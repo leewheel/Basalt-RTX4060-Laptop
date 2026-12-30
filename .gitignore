@@ -1,0 +1,102 @@
+# =====================================================================
+# Basalt-RTX40 本地部署 + BasaltDesktop —— Git 忽略规则
+# 原则：
+#   1. 模型权重、大体积二进制、虚拟环境、构建产物、日志、缓存、密钥一律不入库
+#   2. 所有源代码（basalt/serve、basalt/tools、BasaltDesktop/*.cs|*.xaml、
+#      配置模板、脚本、文档）都不被忽略
+# =====================================================================
+
+# ---------- 模型权重 / 大文件 ----------
+/models/
+*.basalt
+*.basalt.*
+*.gguf
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.onnx
+*.exl3
+*.h5
+*.npy
+*.npz
+*.bin
+*.part
+*.incomplete
+*.parts/
+*.download.json
+.cache/
+
+# ---------- 压缩包 / 镜像（避免误传大文件） ----------
+*.zip
+*.7z
+*.rar
+*.tar
+*.tar.gz
+*.tgz
+*.gz
+*.xz
+*.iso
+*.img
+
+# ---------- 编译产物 / 二进制 ----------
+*.exe
+*.dll
+*.pdb
+*.lib
+*.so
+*.dylib
+*.o
+*.obj
+*.pyc
+*.pyo
+*.class
+*.wasm
+
+# ---------- 虚拟环境 / 依赖 / 缓存 ----------
+.venv/
+venv/
+env/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+node_modules/
+.cache/
+*.cache/
+
+# ---------- 公开的预编译发行包与桌面程序输出 ----------
+/basalt/bin/
+/basalt/__pycache__/
+/basalt/serve/__pycache__/
+/basalt/tools/__pycache__/
+/BasaltDesktop/app/
+/BasaltDesktop/bin/
+/BasaltDesktop/obj/
+/BasaltDesktop/publish_test/
+/BasaltDesktop/.vs/
+*.user
+*.suo
+
+# ---------- 日志 / 运行状态 / 备份 ----------
+*.log
+*.err
+*.bak
+*.bak-*
+*.bak.*
+*.totals.json
+.hf_model_info.json
+
+# ---------- 密钥 / 本机隐私数据 ----------
+api_key.txt
+*.key
+*.pem
+.env
+.env.*
+BasaltDesktop/app/data/
+
+# ---------- 系统杂项 ----------
+.DS_Store
+Thumbs.db
+desktop.ini

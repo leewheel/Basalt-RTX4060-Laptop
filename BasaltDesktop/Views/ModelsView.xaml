@@ -1,0 +1,192 @@
+﻿<UserControl x:Class="BasaltDesktop.Views.ModelsView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             mc:Ignorable="d" d:DesignHeight="820" d:DesignWidth="1180">
+    <UserControl.Resources>
+        <Style x:Key="ModelItemStyle" TargetType="ListBoxItem" BasedOn="{StaticResource ConvItem}">
+            <Setter Property="AutomationProperties.Name" Value="{Binding Name}"/>
+        </Style>
+    </UserControl.Resources>
+    <Grid>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="312"/>
+            <ColumnDefinition Width="*"/>
+        </Grid.ColumnDefinitions>
+
+        <!-- ============================ 左侧：模型目录 ============================ -->
+        <Border Grid.Column="0" Background="{DynamicResource SidebarBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,0,1,0">
+            <DockPanel>
+                <StackPanel DockPanel.Dock="Top" Margin="14,14,14,8">
+                    <DockPanel>
+                        <Button x:Name="RefreshCatalogBtn" DockPanel.Dock="Right" Style="{StaticResource BtnGhost}" Content="刷新目录" Click="RefreshCatalog_Click" FontSize="12" Padding="8,4"/>
+                        <TextBlock x:Name="CatalogTitle" Text="模型目录" FontSize="13.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                    </DockPanel>
+                    <Border Background="{DynamicResource InputBrush}" BorderBrush="{DynamicResource InputBorderBrush}" BorderThickness="1" CornerRadius="8" Margin="0,10,0,0">
+                        <Grid>
+                            <TextBox x:Name="SearchBox" Background="Transparent" BorderThickness="0" Foreground="{DynamicResource TextBrush}"
+                                     CaretBrush="{DynamicResource AccentBrush}" SelectionBrush="{DynamicResource SelectionBrush}" Padding="9,6" FontSize="12.5"
+                                     TextChanged="SearchBox_TextChanged"/>
+                            <TextBlock x:Name="SearchHint" Text="搜索模型名称 / 简介…" Foreground="{DynamicResource TextFaintBrush}" FontSize="12.5"
+                                       Margin="11,7,0,0" IsHitTestVisible="False"/>
+                        </Grid>
+                    </Border>
+                    <Grid Margin="0,9,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <RadioButton x:Name="ModeAllRadio" Grid.Column="0" GroupName="modelListMode" Style="{StaticResource ChipRadio}"
+                                     Content="全部模型" IsChecked="True" Margin="0,0,5,0" Checked="ModeAll_Checked"/>
+                        <RadioButton x:Name="ModeRecentRadio" Grid.Column="1" GroupName="modelListMode" Style="{StaticResource ChipRadio}"
+                                     Content="近 2 天更新" Margin="5,0,0,0" Checked="ModeRecent_Checked"/>
+                    </Grid>
+                    <TextBlock x:Name="RecentScopeText" Style="{StaticResource Faint}" FontSize="11" TextWrapping="Wrap" Margin="1,6,0,0" Visibility="Collapsed"
+                               Text="Hugging Face 近 48 小时更新、含真实 .basalt 文件的仓库"/>
+                </StackPanel>
+
+                <!-- 底部：下载目录信息 -->
+                <Border DockPanel.Dock="Bottom" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,1,0,0" Padding="13,9,10,9">
+                    <StackPanel>
+                        <TextBlock x:Name="DirText" Style="{StaticResource Faint}" TextTrimming="CharacterEllipsis" Text="下载目录"/>
+                        <DockPanel Margin="0,4,0,0">
+                            <Button DockPanel.Dock="Right" Style="{StaticResource BtnGhost}" Content="打开目录" Click="OpenModelsDir_Click" FontSize="11.5" Padding="6,3"/>
+                            <TextBlock x:Name="DirFreeText" Style="{StaticResource Faint}" VerticalAlignment="Center"/>
+                        </DockPanel>
+                    </StackPanel>
+                </Border>
+
+                <ListBox x:Name="ModelList" Background="Transparent" BorderThickness="0" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                         ItemContainerStyle="{StaticResource ModelItemStyle}" SelectionChanged="ModelList_SelectionChanged"
+                         Padding="6,0,6,10" VirtualizingPanel.IsVirtualizing="False">
+                    <ListBox.ItemTemplate>
+                        <DataTemplate>
+                            <StackPanel>
+                                <TextBlock Text="{Binding Name}" FontWeight="Bold" FontSize="13.2" Foreground="{DynamicResource TextBrush}"
+                                           TextTrimming="CharacterEllipsis" LineHeight="20" LineStackingStrategy="BlockLineHeight"/>
+                                <TextBlock Text="{Binding Sub}" Foreground="{DynamicResource DetailSubBrush}" FontSize="11.8" Margin="0,5,0,0"
+                                           TextWrapping="Wrap" LineHeight="18" LineStackingStrategy="BlockLineHeight"/>
+                                <Border Visibility="{Binding BadgeVis}" Background="{Binding BadgeBg}" CornerRadius="6" Padding="7,2,7,2" Margin="0,7,0,0" HorizontalAlignment="Left">
+                                    <TextBlock Text="{Binding BadgeText}" Foreground="{Binding BadgeFg}" FontSize="11.2"/>
+                                </Border>
+                            </StackPanel>
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
+            </DockPanel>
+        </Border>
+
+        <!-- ============================ 右侧：模型详情 ============================ -->
+        <Grid Grid.Column="1">
+            <ScrollViewer x:Name="DetailScroll" VerticalScrollBarVisibility="Auto" Padding="24,18,24,26">
+                <StackPanel MaxWidth="1020" HorizontalAlignment="Stretch">
+
+                    <TextBlock x:Name="EmptyHint" Text="从左侧选择一个模型，查看中文介绍、可下载的量化包与官方资料"
+                               Style="{StaticResource Dim}" Margin="0,60,0,0" HorizontalAlignment="Center"/>
+
+                    <StackPanel x:Name="DetailPanel" Visibility="Collapsed">
+
+                        <!-- 下载任务面板 -->
+                        <Border x:Name="TasksCard" Style="{StaticResource Card}" Margin="0,0,0,16" Visibility="Collapsed" Padding="16,14">
+                            <StackPanel>
+                                <DockPanel Margin="0,0,0,2">
+                                    <TextBlock Text="下载任务" Style="{StaticResource CardTitle}"/>
+                                    <TextBlock x:Name="TasksSummary" DockPanel.Dock="Right" Style="{StaticResource Faint}" VerticalAlignment="Center"/>
+                                </DockPanel>
+                                <StackPanel x:Name="TaskRows"/>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- 头部：名称、简介、规格 -->
+                        <Border Style="{StaticResource Card}">
+                            <StackPanel>
+                                <DockPanel>
+                                    <Button x:Name="OpenHfBtn" DockPanel.Dock="Right" VerticalAlignment="Top" Style="{StaticResource BtnGhost}"
+                                            Content="在 Hugging Face 查看 ↗" Click="OpenHf_Click" ToolTip="用默认浏览器打开该模型的 Hugging Face 页面"/>
+                                    <StackPanel Margin="0,0,12,0">
+                                        <TextBlock x:Name="DetailName" FontSize="21" FontWeight="Bold" TextWrapping="Wrap"/>
+                                        <TextBlock x:Name="DetailTagline" Foreground="{DynamicResource DetailTaglineBrush}" FontSize="13.2" Margin="0,6,0,0" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                </DockPanel>
+                                <TextBlock x:Name="DetailId" Style="{StaticResource Faint}" FontFamily="Cascadia Mono, Consolas, Microsoft YaHei UI" Margin="0,8,0,0" TextTrimming="CharacterEllipsis"/>
+                                <WrapPanel x:Name="SpecChips" Margin="0,13,0,0"/>
+                                <TextBlock x:Name="DetailSummary" TextWrapping="Wrap" FontSize="13.6" LineHeight="23" Margin="0,10,0,0"/>
+                                <Border x:Name="HighlightCard" Background="{DynamicResource ControlBgBrush}" BorderBrush="{DynamicResource HighlightBorderBrush}" BorderThickness="1" CornerRadius="9" Padding="14,11,14,8" Margin="0,14,0,0">
+                                    <StackPanel>
+                                        <TextBlock Text="核心亮点" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextDimBrush}" Margin="0,0,0,6"/>
+                                        <StackPanel x:Name="HighlightPanel"/>
+                                    </StackPanel>
+                                </Border>
+                                <Border x:Name="NoteCard" Background="{DynamicResource NoteCardBgBrush}" BorderBrush="{DynamicResource NoteCardBorderBrush}" BorderThickness="1" CornerRadius="9" Padding="13,9" Margin="0,12,0,0" Visibility="Collapsed">
+                                    <TextBlock x:Name="DetailNote" Foreground="{DynamicResource NoteFgBrush}" FontSize="12.6" TextWrapping="Wrap" LineHeight="20"/>
+                                </Border>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- 与当前运行模型的逐项对比 -->
+                        <Border x:Name="CompareCard" Style="{StaticResource Card}" Margin="0,16,0,0" Padding="16,13">
+                            <StackPanel>
+                                <DockPanel>
+                                    <Border x:Name="CompareBadge" DockPanel.Dock="Right" CornerRadius="6" Padding="9,3" Background="{DynamicResource Panel2Brush}" VerticalAlignment="Top" Margin="10,0,0,0">
+                                        <TextBlock x:Name="CompareBadgeText" Text="对比当前模型" Foreground="{DynamicResource TextDimBrush}" FontSize="11.6" FontWeight="SemiBold"/>
+                                    </Border>
+                                    <TextBlock Text="对比当前运行模型：更强还是更弱" Style="{StaticResource CardTitle}" VerticalAlignment="Center"/>
+                                </DockPanel>
+                                <TextBlock x:Name="CompareBaseline" Style="{StaticResource Faint}" Margin="0,6,0,0" TextWrapping="Wrap" LineHeight="18.5"/>
+                                <TextBlock x:Name="CompareHeadline" FontSize="13.8" FontWeight="SemiBold" Margin="0,7,0,0" TextWrapping="Wrap" LineHeight="22" Foreground="{DynamicResource TextBrush}"/>
+                                <StackPanel x:Name="CompareRows" Margin="0,8,0,0"/>
+                                <TextBlock x:Name="CompareFootnote" Style="{StaticResource Faint}" Margin="0,6,0,0" TextWrapping="Wrap" LineHeight="18"/>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- 本机适配评估（科学建议：模型级） -->
+                        <Border x:Name="AdvisorCard" Style="{StaticResource Card}" Margin="0,16,0,0" Padding="16,13">
+                            <StackPanel>
+                                <DockPanel>
+                                    <Border x:Name="AdvBadge" DockPanel.Dock="Right" CornerRadius="6" Padding="9,3" Background="{StaticResource Panel2Brush}" VerticalAlignment="Top" Margin="10,0,0,0">
+                                        <TextBlock x:Name="AdvBadgeText" Text="评估中…" Foreground="{DynamicResource TextDimBrush}" FontSize="11.6"/>
+                                    </Border>
+                                    <TextBlock Text="本机适配评估" Style="{StaticResource CardTitle}" VerticalAlignment="Center"/>
+                                </DockPanel>
+                                <TextBlock x:Name="AdvMachine" Style="{StaticResource Faint}" Margin="0,6,0,0" TextWrapping="Wrap" LineHeight="18.5"/>
+                                <TextBlock x:Name="AdvHeadline" FontSize="13.4" Margin="0,7,0,0" TextWrapping="Wrap" LineHeight="21"/>
+                                <TextBlock x:Name="AdvDetail" Style="{StaticResource Faint}" Margin="0,6,0,0" TextWrapping="Wrap" LineHeight="18.5"/>
+                                <StackPanel x:Name="AdvLocalPanel" Margin="0,12,0,0" Visibility="Collapsed"/>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- 可下载文件 -->
+                        <Border x:Name="PacksCard" Style="{StaticResource Card}" Margin="0,16,0,0">
+                            <StackPanel>
+                                <DockPanel Margin="0,0,0,2">
+                                    <TextBlock Text="模型文件（.basalt 权重包）" Style="{StaticResource CardTitle}"/>
+                                    <TextBlock x:Name="PacksHint" DockPanel.Dock="Right" Style="{StaticResource Faint}" VerticalAlignment="Center"/>
+                                </DockPanel>
+                                <TextBlock x:Name="PacksSub" Style="{StaticResource Faint}" TextWrapping="Wrap" Margin="0,4,0,2"/>
+                                <TextBlock x:Name="AdviceHint" Text="点击任意一行（或右侧「适配建议」），查看该量化版本在本机能不能跑、预计速度和量化质量档位。"
+                                           Foreground="{DynamicResource DetailSubBrush}" FontSize="12.2" Margin="0,3,0,0" TextWrapping="Wrap"/>
+                                <StackPanel x:Name="PackRows"/>
+                                <TextBlock x:Name="PacksFooter" Style="{StaticResource Faint}" TextWrapping="Wrap" Margin="0,12,0,0" LineHeight="19"/>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- 详细介绍 -->
+                        <Border x:Name="DocsCard" Style="{StaticResource Card}" Margin="0,16,0,0">
+                            <StackPanel>
+                                <DockPanel Margin="0,0,0,10">
+                                    <StackPanel Orientation="Horizontal" DockPanel.Dock="Left">
+                                        <RadioButton x:Name="TabCard" GroupName="detail" Style="{StaticResource ChipRadio}" Content="Hugging Face 模型卡" IsChecked="True" Checked="DetailTab_Changed"/>
+                                        <RadioButton x:Name="TabGuide" GroupName="detail" Style="{StaticResource ChipRadio}" Content="Basalt 官方指南" Checked="DetailTab_Changed" Margin="8,0,0,0"/>
+                                    </StackPanel>
+                                    <TextBlock x:Name="DocStatus" DockPanel.Dock="Right" Style="{StaticResource Faint}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                                </DockPanel>
+                                <ContentControl x:Name="DocHost" Focusable="False"/>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </StackPanel>
+            </ScrollViewer>
+        </Grid>
+    </Grid>
+</UserControl>

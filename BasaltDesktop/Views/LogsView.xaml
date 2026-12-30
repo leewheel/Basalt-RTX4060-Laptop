@@ -1,0 +1,34 @@
+﻿<UserControl x:Class="BasaltDesktop.Views.LogsView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             mc:Ignorable="d" d:DesignHeight="820" d:DesignWidth="1120">
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
+
+        <Border Grid.Row="0" Background="{DynamicResource SidebarBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,0,0,1" Padding="14,8">
+            <DockPanel>
+                <StackPanel Orientation="Horizontal" DockPanel.Dock="Right">
+                    <CheckBox x:Name="AutoScroll" Content="自动滚动" IsChecked="True" Foreground="{DynamicResource TextDimBrush}" FontSize="12" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                    <Button Style="{StaticResource BtnGhost}" Content="复制全部" Click="CopyAll_Click"/>
+                    <Button Style="{StaticResource BtnGhost}" Content="打开引擎日志文件" Click="OpenEngineLog_Click"/>
+                    <Button Style="{StaticResource BtnGhost}" Content="清空" Click="Clear_Click"/>
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <TextBlock Text="引擎日志" FontWeight="SemiBold" FontSize="13.5" VerticalAlignment="Center"/>
+                    <TextBlock x:Name="SourceText" Style="{StaticResource Faint}" Margin="10,1,0,0" VerticalAlignment="Center" Text="进程输出"/>
+                </StackPanel>
+            </DockPanel>
+        </Border>
+
+        <TextBox Grid.Row="1" x:Name="LogBox" IsReadOnly="True" Background="{DynamicResource BgBrush}" Foreground="{DynamicResource TextSoftBrush}"
+                 BorderThickness="0" FontFamily="Cascadia Mono, Consolas, Microsoft YaHei UI" FontSize="12.2"
+                 Padding="16,10,10,10" AcceptsReturn="True" TextWrapping="NoWrap"
+                 HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto"
+                 IsReadOnlyCaretVisible="False" SelectionBrush="{DynamicResource SelectionBrush}"/>
+    </Grid>
+</UserControl>

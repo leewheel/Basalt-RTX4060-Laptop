@@ -1,0 +1,13 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "models/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-ACQH58F-Basalt/DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-3bebb5f2e-ACQH58F.basalt",
+      "alias": "DeepSeek-V4.1-Flash-1214-Uncensored-TC7S8-1280-A"
+    }
+  ],
+  "server": {
+    "host": "0.0.0.0",
+    "port": 8090
+  }
+}

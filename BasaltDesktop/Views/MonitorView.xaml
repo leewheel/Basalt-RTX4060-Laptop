@@ -1,0 +1,201 @@
+﻿<UserControl x:Class="BasaltDesktop.Views.MonitorView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             mc:Ignorable="d" d:DesignHeight="820" d:DesignWidth="1120">
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="26,22,26,28" MaxWidth="1100" HorizontalAlignment="Stretch">
+
+            <!-- 引擎控制 -->
+            <Border Style="{StaticResource Card}">
+                <StackPanel>
+                    <DockPanel>
+                        <TextBlock DockPanel.Dock="Right" x:Name="VersionText" Style="{StaticResource Faint}" VerticalAlignment="Center"/>
+                        <TextBlock Text="引擎控制" Style="{StaticResource CardTitle}"/>
+                    </DockPanel>
+
+                    <StackPanel Orientation="Horizontal" Margin="0,14,0,0">
+                        <Ellipse x:Name="StateDot" Width="12" Height="12" Fill="{DynamicResource TextFaintBrush}" Margin="0,0,10,0" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="StateText" Text="未启动" FontSize="22" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="StateDetail" Style="{StaticResource Dim}" Margin="14,0,0,3" VerticalAlignment="Bottom" TextTrimming="CharacterEllipsis"/>
+                    </StackPanel>
+
+                    <ProgressBar x:Name="LoadBar" Margin="0,14,0,0" Visibility="Collapsed" Minimum="0" Maximum="100"/>
+
+                    <Grid Margin="0,18,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                            <TextBlock Text="模型配置" Style="{StaticResource Dim}" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                            <Button x:Name="ConfigBtn" Style="{StaticResource Btn}" Click="ConfigBtn_Click" ToolTip="切换使用的 basalt_config*.json（需重启引擎生效）">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock x:Name="ConfigBtnText" Text="" VerticalAlignment="Center"/>
+                                    <TextBlock Text="&#xE70D;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="9" Margin="14,2,0,0" VerticalAlignment="Center" Foreground="{DynamicResource TextDimBrush}"/>
+                                </StackPanel>
+                            </Button>
+                        </StackPanel>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal">
+                            <Button x:Name="StartBtn" Style="{StaticResource BtnPrimary}" Click="Start_Click" Margin="0,0,8,0">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE768;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11" Margin="0,1,7,0" VerticalAlignment="Center"/>
+                                    <TextBlock Text="启动"/>
+                                </StackPanel>
+                            </Button>
+                            <Button x:Name="RestartBtn" Style="{StaticResource Btn}" Click="Restart_Click" Margin="0,0,8,0">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE72C;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11" Margin="0,1,7,0" VerticalAlignment="Center"/>
+                                    <TextBlock Text="重启"/>
+                                </StackPanel>
+                            </Button>
+                            <Button x:Name="StopBtn" Style="{StaticResource BtnDanger}" Click="Stop_Click">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE71A;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="10" Margin="0,1,7,0" VerticalAlignment="Center"/>
+                                    <TextBlock Text="停止"/>
+                                </StackPanel>
+                            </Button>
+                        </StackPanel>
+                    </Grid>
+
+                    <Border x:Name="InfoStrip" Background="{DynamicResource ControlBgBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="9" Padding="12,9" Margin="0,16,0,0" Visibility="Collapsed">
+                        <TextBlock x:Name="InfoText" Style="{StaticResource Dim}" TextWrapping="Wrap"/>
+                    </Border>
+                </StackPanel>
+            </Border>
+
+            <!-- API 接入 -->
+            <Border Style="{StaticResource Card}" Margin="0,18,0,0">
+                <StackPanel>
+                    <DockPanel>
+                        <TextBlock DockPanel.Dock="Right" x:Name="ApiStatusText" Style="{StaticResource Faint}" VerticalAlignment="Center"/>
+                        <TextBlock Text="API 接入" Style="{StaticResource CardTitle}"/>
+                    </DockPanel>
+
+                    <Grid Margin="0,14,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="86"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="接口地址" Style="{StaticResource Dim}" VerticalAlignment="Center"/>
+                        <TextBox Grid.Column="1" x:Name="ApiUrlBox" IsReadOnly="True" BorderThickness="0" Background="Transparent" Foreground="{DynamicResource TextBrush}" FontFamily="Consolas" FontSize="13" Padding="0" VerticalAlignment="Center" IsTabStop="False"/>
+                        <Button Grid.Column="2" Style="{StaticResource BtnGhost}" Content="复制地址" Click="CopyApiUrl_Click"/>
+                    </Grid>
+
+                    <Grid Margin="0,8,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="86"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="API Key" Style="{StaticResource Dim}" VerticalAlignment="Center"/>
+                        <TextBox Grid.Column="1" x:Name="ApiKeyBox" IsReadOnly="True" BorderThickness="0" Background="Transparent" Foreground="{DynamicResource WarnFgBrush}" FontFamily="Consolas" FontSize="13" Padding="0" VerticalAlignment="Center" TextWrapping="Wrap" IsTabStop="False"/>
+                        <Button Grid.Column="2" x:Name="CopyApiKeyBtn" Style="{StaticResource BtnGhost}" Content="复制 Key" Click="CopyApiKey_Click"/>
+                    </Grid>
+
+                    <TextBlock x:Name="ApiHintText" Style="{StaticResource Faint}" TextWrapping="Wrap" Margin="0,10,0,0" LineHeight="19"
+                               Text="OpenAI 兼容：POST /v1/chat/completions  ·  Anthropic 兼容：POST /v1/messages  ·  请求头 Authorization: Bearer &lt;API Key&gt;（Anthropic 用 x-api-key）  ·  统计 / 控制台：http://127.0.0.1:8090/"/>
+                    <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                        <Button Style="{StaticResource BtnGhost}" Content="复制 curl 示例（OpenAI）" Click="CopyCurl_Click"/>
+                        <Button Style="{StaticResource BtnGhost}" Content="复制 地址 + Key" Click="CopyAddrKey_Click" Margin="8,0,0,0"/>
+                        <TextBlock x:Name="ApiCopiedText" Foreground="{DynamicResource GreenBrush}" FontSize="12.5" VerticalAlignment="Center" Margin="10,0,0,0"/>
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+
+            <!-- 实时资源 -->
+            <TextBlock Text="实时资源" Style="{StaticResource CardTitle}" Margin="4,22,0,10"/>
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+
+                <Border Grid.Row="0" Grid.Column="0" Style="{StaticResource Card}" Padding="16,13" Margin="0,0,12,12">
+                    <StackPanel>
+                        <TextBlock Text="GPU 利用率" Style="{StaticResource Dim}"/>
+                        <TextBlock x:Name="GpuUtilVal" Text="—" FontSize="26" FontWeight="SemiBold" Margin="0,4,0,0"/>
+                        <TextBlock x:Name="GpuUtilSub" Text="—" Style="{StaticResource Faint}" TextTrimming="CharacterEllipsis" Margin="0,2,0,0"/>
+                    </StackPanel>
+                </Border>
+                <Border Grid.Row="0" Grid.Column="1" Style="{StaticResource Card}" Padding="16,13" Margin="0,0,12,12">
+                    <StackPanel>
+                        <TextBlock Text="显存占用" Style="{StaticResource Dim}"/>
+                        <TextBlock x:Name="VramVal" Text="—" FontSize="26" FontWeight="SemiBold" Margin="0,4,0,0"/>
+                        <TextBlock x:Name="VramSub" Text="—" Style="{StaticResource Faint}" Margin="0,2,0,0"/>
+                    </StackPanel>
+                </Border>
+                <Border Grid.Row="0" Grid.Column="2" Style="{StaticResource Card}" Padding="16,13" Margin="0,0,0,12">
+                    <StackPanel>
+                        <TextBlock Text="GPU 温度 / 功耗" Style="{StaticResource Dim}"/>
+                        <TextBlock x:Name="GpuTempVal" Text="—" FontSize="26" FontWeight="SemiBold" Margin="0,4,0,0"/>
+                        <TextBlock x:Name="GpuTempSub" Text="—" Style="{StaticResource Faint}" Margin="0,2,0,0"/>
+                    </StackPanel>
+                </Border>
+                <Border Grid.Row="1" Grid.Column="0" Style="{StaticResource Card}" Padding="16,13" Margin="0,0,12,0">
+                    <StackPanel>
+                        <TextBlock Text="系统内存" Style="{StaticResource Dim}"/>
+                        <TextBlock x:Name="RamVal" Text="—" FontSize="26" FontWeight="SemiBold" Margin="0,4,0,0"/>
+                        <TextBlock x:Name="RamSub" Text="—" Style="{StaticResource Faint}" Margin="0,2,0,0"/>
+                    </StackPanel>
+                </Border>
+                <Border Grid.Row="1" Grid.Column="1" Style="{StaticResource Card}" Padding="16,13" Margin="0,0,12,0">
+                    <StackPanel>
+                        <TextBlock Text="解码速度" Style="{StaticResource Dim}"/>
+                        <TextBlock x:Name="SpeedVal" Text="—" FontSize="26" FontWeight="SemiBold" Margin="0,4,0,0"/>
+                        <TextBlock x:Name="SpeedSub" Text="实时 tok/s" Style="{StaticResource Faint}" Margin="0,2,0,0"/>
+                    </StackPanel>
+                </Border>
+                <Border Grid.Row="1" Grid.Column="2" Style="{StaticResource Card}" Padding="16,13" Margin="0,0,0,0">
+                    <StackPanel>
+                        <TextBlock Text="KV 缓存 / 专家缓存" Style="{StaticResource Dim}"/>
+                        <TextBlock x:Name="KvVal" Text="—" FontSize="26" FontWeight="SemiBold" Margin="0,4,0,0"/>
+                        <TextBlock x:Name="KvSub" Text="—" Style="{StaticResource Faint}" TextTrimming="CharacterEllipsis" Margin="0,2,0,0"/>
+                    </StackPanel>
+                </Border>
+            </Grid>
+
+            <!-- 最近请求 -->
+            <Border Style="{StaticResource Card}" Margin="0,22,0,0">
+                <StackPanel>
+                    <DockPanel>
+                        <TextBlock x:Name="ReqSummary" DockPanel.Dock="Right" Style="{StaticResource Faint}" VerticalAlignment="Center"/>
+                        <TextBlock Text="最近请求" Style="{StaticResource CardTitle}"/>
+                    </DockPanel>
+
+                    <Grid Margin="0,14,0,6">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="70"/>
+                            <ColumnDefinition Width="72"/>
+                            <ColumnDefinition Width="110"/>
+                            <ColumnDefinition Width="86"/>
+                            <ColumnDefinition Width="86"/>
+                            <ColumnDefinition Width="92"/>
+                            <ColumnDefinition Width="66"/>
+                            <ColumnDefinition Width="66"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="时间" Style="{StaticResource Faint}"/>
+                        <TextBlock Grid.Column="1" Text="模型" Style="{StaticResource Faint}"/>
+                        <TextBlock Grid.Column="2" Text="接口" Style="{StaticResource Faint}"/>
+                        <TextBlock Grid.Column="3" Text="输入 tokens" Style="{StaticResource Faint}" HorizontalAlignment="Right"/>
+                        <TextBlock Grid.Column="4" Text="输出 tokens" Style="{StaticResource Faint}" HorizontalAlignment="Right"/>
+                        <TextBlock Grid.Column="5" Text="解码 tok/s" Style="{StaticResource Faint}" HorizontalAlignment="Right"/>
+                        <TextBlock Grid.Column="6" Text="首字 s" Style="{StaticResource Faint}" HorizontalAlignment="Right"/>
+                        <TextBlock Grid.Column="7" Text="耗时 s" Style="{StaticResource Faint}" HorizontalAlignment="Right"/>
+                    </Grid>
+                    <Border Height="1" Background="{DynamicResource BorderBrush}"/>
+                    <StackPanel x:Name="ReqRows" Margin="0,2,0,0"/>
+                    <TextBlock x:Name="ReqEmpty" Style="{StaticResource Faint}" Text="暂无请求记录。在「对话」里发一条消息试试。" Margin="0,10,0,2"/>
+                </StackPanel>
+            </Border>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>
