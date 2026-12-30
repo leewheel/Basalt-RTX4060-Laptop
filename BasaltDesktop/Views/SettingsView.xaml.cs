@@ -157,7 +157,8 @@ public partial class SettingsView : UserControl
             : "未找到 api_key.txt（引擎将以无密钥模式启动）";
 
         var ver = App.Server.Version;
-        AboutEngineText.Text = "引擎：" + (string.IsNullOrEmpty(ver) ? "Basalt-RTX40" : ver) + $"  ·  当前端口 {App.Api.Port}";
+        var engineVer = BasaltServer.FormatEngineVersion(ver);
+        AboutEngineText.Text = $"项目：{BasaltServer.BrandName}  ·  引擎版本：{(string.IsNullOrEmpty(engineVer) ? "未知" : engineVer)}  ·  当前端口 {App.Api.Port}";
         UpdateThemeSelection();
         _loaded = true;
     }

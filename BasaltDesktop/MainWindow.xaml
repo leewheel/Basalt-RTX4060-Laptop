@@ -98,7 +98,7 @@
                         <TextBlock x:Name="TopTok" Style="{StaticResource Dim}" VerticalAlignment="Center" Margin="0,0,16,0"/>
                         <TextBlock x:Name="TopVram" Style="{StaticResource Dim}" VerticalAlignment="Center" Margin="0,0,16,0"/>
                         <Border Background="{DynamicResource PillBgBrush}" CornerRadius="9" Padding="9,4" VerticalAlignment="Center">
-                            <TextBlock x:Name="TopVersion" Text="Basalt" FontSize="11.5" Foreground="{DynamicResource TextDimBrush}"/>
+                            <TextBlock x:Name="TopVersion" Text="leewheel-RTX4060Laptop" FontSize="11.5" Foreground="{DynamicResource TextDimBrush}"/>
                         </Border>
                     </StackPanel>
                     <TextBlock x:Name="PageTitle" Text="对话" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center"/>

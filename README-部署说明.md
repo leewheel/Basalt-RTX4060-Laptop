@@ -206,3 +206,23 @@ D:\0.Basalt\
 - `BasaltApi.StreamChatAsync` 加固：流式请求显式发送 `Connection: close`、`Accept: text/event-stream`（避免 HTTP/1.1 池化连接对接 HTTP/1.0 响应流提前 EOF）；若服务端返回 `application/json` 普通 JSON 而非 SSE，自动解析 `choices[].message`/`delta` 或 `error.message`；SSE 循环同时捕获混入的非标准错误 JSON 行；若流结束且正文、思考、completion_tokens、finish_reason 全部为空，返回带行数、data 事件数、`[DONE]` 状态和现场片段的明确错误提示。兼容 `content` 为文本分片数组的格式。
 - `MessageView.RefreshFinal`：正文为空时不再留一张空白卡片，显示“只有思考内容请展开思考过程”或具体结束原因说明。
 - 验证：隔离副本与正式窗口均通过真实流式收发，多轮上下文正常，正文、思考折叠和 token/耗时统计完整显示。
+
+---
+
+## 上游合并与 `leewheel` 品牌改名（2026-12-30 晚间）
+
+- **品牌名称**：项目名统一为 `leewheel-RTX4060Laptop`（`BasaltServer.BrandName` 常量）。
+  - 桌面 GUI 右上角徽标固定显示 **`leewheel-RTX4060Laptop · :8090`**，不拼引擎 `--version` 串；悬浮提示显示项目名与引擎版本，监控页显示 `leewheel-RTX4060Laptop · 引擎 v0.4.7-mb · 端口 ...`，设置页显示 `项目：leewheel-RTX4060Laptop · 引擎版本：...`。
+  - 引擎自身 `--version` 输出为 `leewheel-v0.4.7-mb`（仅作引擎内部版本标识，GUI 通过 `FormatEngineVersion` 提取出 `v0.4.7-mb` 作为引擎版本号展示）。侧边栏 `BASALT` 标识与 HF 模型仓库名保留。
+- **合并路线与实测排除过程**：
+  - 当前运行引擎属 `marcellobarile/Basalt-RTX40` 分支线（`v0.4.7-mb` = `57793b3f5`）。
+  - `marcello` 在 `v0.4.7-mb` 之后唯一新提交为 `cd4bb5b7f feat: inspect reasoning and token probabilities in Chat and Requests`（为 Web 控制台 Chat/Requests 增加思考过程与 token 概率分布查看器，纯 Python `serve/` 与 Web 前端，零 C++/CUDA 改动）。已合入并在 API 实测 `logprobs` 正常返回 token 概率。
+  - 同时评估了 `FahadAlAlawi` 上游 `main`（0.12.0 代码线，wave1/wave2/wave3 PR #145–#147）与 marcello 线差异（双向分叉：上游独有 846+ 提交、marcello 独有 44 提交、预演合并约 80 个核心文件冲突）。本机实机编译 `d0ace0743`（含 wave3）后发现 Qwen4exp 推理严重回归：同一模型文件与同一组英文 token ID 下，原生二进制贪心输出全为 token 24（字符 `9`），而旧 `v0.4.7-mb` 正常输出 Paris；排除 `spec=0`、`kv=fp16`、`resident-experts=false` 均无效。因此**不采用 0.12.0 主线作为运行引擎**（保留实验分支 `test-leewheel-0.12.0-wave3` 供后续上游修复后参考）。
+- **最终落地代码**：
+  - 源码仓 `D:\0.Basalt\Basalt40-Origin\Basalt-RTX40`：当前分支 `leewheel`（基线 `marcello/main` = `cd4bb5b7f` + 本地品牌提交 `d9176115f`），本地 `main` 保持跟踪 `origin/main`（未推送 GitHub，推送由用户在 GitHub Desktop 自行确认）。
+  - 运行目录 `D:\0.Basalt\basalt`：`serve`、`tools`、`data`、`docs` 已与新源码树精确同步；`bin` 为新编译 exe（保留 cuBLAS/cuDART DLL）；原 `.venv` 与 `pyproject.toml`/`uv.lock` 完全匹配未重建。
+- **回滚备份**：升级前的完整旧运行目录保留在 `D:\0.Basalt\basalt.bak-v0.4.7-mb`（另有更早的 `basalt.bak-v0.3.20` 未动）。
+- **验收记录**：
+  - `config check` 主力配置退出码 0；`/health` 返回 `loaded=true, model=Swift-Qwen4-35B-A3B-LiberShift, max_context=262144`。
+  - API 非流式中文回复“我是千问……2 + 3 = **5**”（`finish=stop`）；流式 SSE 回复“在的”。
+  - 正式 GUI 实发“只回复两个字：在的”，窗口正常显示回复“在的”、思考过程与 token 统计，徽标 `leewheel-v0.4.7-mb · :8090`，主题保持 `aurora`。

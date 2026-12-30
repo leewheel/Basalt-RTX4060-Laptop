@@ -102,7 +102,8 @@ public partial class MonitorView : UserControl
         RestartBtn.IsEnabled = srv.State is not EngineState.Stopping;
         ConfigBtn.IsEnabled = srv.State is EngineState.Stopped or EngineState.Error;
 
-        VersionText.Text = (string.IsNullOrEmpty(srv.Version) ? "Basalt" : srv.Version) + $"   ·   端口 {App.Api.Port}";
+        var engineVer = BasaltServer.FormatEngineVersion(srv.Version);
+        VersionText.Text = BasaltServer.BrandName + (string.IsNullOrEmpty(engineVer) ? "" : $"   ·   引擎 {engineVer}") + $"   ·   端口 {App.Api.Port}";
 
         if (srv.State == EngineState.Ready && h != null)
         {

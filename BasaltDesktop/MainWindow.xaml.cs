@@ -144,7 +144,9 @@ public partial class MainWindow : Window
         SideToggleBtn.Content = btn;
         SideToggleBtn.IsEnabled = enabled;
         SideToggleBtn.Style = (Style)FindResource(srv.State == EngineState.Ready ? "BtnDanger" : "Btn");
-        TopVersion.Text = (string.IsNullOrEmpty(srv.Version) ? "Basalt" : srv.Version) + $" · :{App.Api.Port}";
+        var engineVer = BasaltServer.FormatEngineVersion(srv.Version);
+        TopVersion.Text = BasaltServer.BrandName + $" · :{App.Api.Port}";
+        TopVersion.ToolTip = $"项目：{BasaltServer.BrandName}   ·   引擎版本：{(string.IsNullOrEmpty(engineVer) ? "未知" : engineVer)}";
 
         ChatPage.RefreshServerUi();
         ConsolePage.RefreshServerUi();

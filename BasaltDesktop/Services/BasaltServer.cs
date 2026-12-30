@@ -30,6 +30,24 @@ public sealed class BasaltServer : IDisposable
         get { lock (_gate) return _proc != null && !_proc.HasExited; }
     }
 
+    public const string BrandName = "leewheel-RTX4060Laptop";
+
+    // Extract the engine's own version (e.g. v0.4.7-mb) without mixing it into the project name.
+    public static string FormatEngineVersion(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "";
+        var s = raw.Trim();
+        foreach (var prefix in new[] { "leewheel-", "Basalt-RTX40-" })
+        {
+            if (s.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                s = s.Substring(prefix.Length);
+                break;
+            }
+        }
+        return s;
+    }
+
     public BasaltServer(BasaltApi api) { _api = api; }
 
     public async Task ProbeVersionAsync()

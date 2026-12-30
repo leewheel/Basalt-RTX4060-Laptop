@@ -1,0 +1,13 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "models/Qwen4-35B-A3B-Unbound-Basalt/Qwen4-35B-A3B-Unbound-Q8_0.basalt",
+      "alias": "Qwen4-35B-A3B-Unbound"
+    }
+  ],
+  "server": {
+    "host": "0.0.0.0",
+    "port": 8090
+  }
+}
