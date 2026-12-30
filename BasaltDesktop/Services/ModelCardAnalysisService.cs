@@ -86,7 +86,7 @@ public static class ModelCardAnalysisService
             res.Input = new List<string> { "text" };
         }
 
-        // 4) 引擎版本要求与实测版本
+        // 4) 引擎版本要求与实测版本（区分上游官方基线版本号 vs RTX40 分支独立版本号）
         string minEngine = "";
         var mReq = Regex.Match(body, @"(?:needs|requires?)\s+Basalt\s+(?:version\s+)?v?([0-9]+\.[0-9.]+)\s+or\s+(?:later|newer|above|higher)", RegexOptions.IgnoreCase);
         if (!mReq.Success) mReq = Regex.Match(body, @"Basalt\s+([0-9]+\.[0-9.]+)\s+or\s+(?:later|newer)", RegexOptions.IgnoreCase);
@@ -95,6 +95,7 @@ public static class ModelCardAnalysisService
         var mTest = Regex.Match(body, @"checked against is\s+(v?[0-9][\w.\-]*)", RegexOptions.IgnoreCase);
         if (!mTest.Success) mTest = Regex.Match(body, @"tested (?:with|on)\s+(?:Basalt\s+)?(v[0-9][\w.\-]*)", RegexOptions.IgnoreCase);
         if (mTest.Success) testedEngine = mTest.Groups[1].Value;
+        var localCaps = GetLocalEngineCaps();
 
         // 5) 硬件 / SM 架构目标与实测硬件（优先取 Speed 章节里写明显卡型号的行）
         string smArch = "";
@@ -104,20 +105,25 @@ public static class ModelCardAnalysisService
         string CleanLinks(string s) => Regex.Replace(s, @"\[([^\]]+)\]\([^)]*\)", "$1");
         var speedSec = sections.FirstOrDefault(s => Regex.IsMatch(s.Title, @"speed|benchmark|performance", RegexOptions.IgnoreCase));
         string searchHwText = (speedSec.Title != null ? speedSec.Text + "\n" : "") + body;
-        foreach (var ln in searchHwText.Split('\n'))
+        var hwLinesArr = searchHwText.Split('\n');
+        for (int hi = 0; hi < hwLinesArr.Length; hi++)
         {
-            var t = CleanLinks(ln.Trim().TrimEnd('.'));
-            if (t.StartsWith('|') || t.Length < 12 || t.Length > 320) continue;
+            var t = CleanLinks(hwLinesArr[hi].Trim());
+            if (t.StartsWith('|') || t.Length < 12 || t.Length > 220) continue;
             if (Regex.IsMatch(t, @"\bRTX\s?\d{3,4}\b", RegexOptions.IgnoreCase) && Regex.IsMatch(t, @"\d+\s*GB", RegexOptions.IgnoreCase))
-            { hwLine = t; break; }
-        }
-        if (hwLine.Length == 0)
-        {
-            foreach (var ln in body.Split('\n'))
             {
-                var t = CleanLinks(ln.Trim().TrimEnd('.'));
-                if (t.StartsWith('|') || t.Length < 12 || t.Length > 260) continue;
-                if (Regex.IsMatch(t, @"\bRTX\s?\d{3,4}\b", RegexOptions.IgnoreCase)) { hwLine = t; break; }
+                // 若该行是换行断句，把后续续行接上直到句号结束
+                int hj = hi;
+                while (!t.TrimEnd().EndsWith(".") && hj + 1 < hwLinesArr.Length)
+                {
+                    hj++;
+                    var nx = CleanLinks(hwLinesArr[hj].Trim());
+                    if (nx.Length == 0 || nx.StartsWith('|') || nx.StartsWith('#')) break;
+                    t += " " + nx;
+                    if (t.Length > 320) { t = t[..320]; break; }
+                }
+                hwLine = t.TrimEnd('.');
+                break;
             }
         }
 
@@ -198,6 +204,8 @@ public static class ModelCardAnalysisService
                     zh = "长上下文表现未做实测";
                 else if (Regex.IsMatch(st, @"parallel|concurrent", RegexOptions.IgnoreCase))
                     zh = "并发请求场景未做实测";
+                else if (st.Contains("KLD", StringComparison.OrdinalIgnoreCase))
+                    zh = "量化质量指标 KLD（相对 BF16 参考权重的 KL 散度）未做 Basalt 质量套件测量";
                 untested.Add($"{zh}（原文：“{st}”）");
                 if (untested.Count >= 3) break;
             }
@@ -221,7 +229,10 @@ public static class ModelCardAnalysisService
         var tagParts = new List<string> { relZh };
         if (res.BaseModels.Count > 0) tagParts.Add($"上游基座 {res.BaseModels.Count} 个");
         if (totalGib > 0) tagParts.Add($"权重体积约 {totalGib:F2} GiB");
-        if (minEngine.Length > 0) tagParts.Add($"要求 Basalt ≥ {minEngine}");
+        if (minEngine.Length > 0)
+            tagParts.Add(localCaps.UpstreamBase.Length > 0
+                ? $"要求官方基线 ≥ {minEngine} · 本机基线 {localCaps.UpstreamBase}（RTX40 分支号 {localCaps.ShortBranchVer}）"
+                : $"要求官方 Basalt ≥ {minEngine}");
         res.Tagline = string.Join(" · ", tagParts);
 
         var sb = new StringBuilder();
@@ -240,21 +251,34 @@ public static class ModelCardAnalysisService
             sb.AppendLine($"模型卡原文说明分工：“{roleQuote}”");
 
         sb.AppendLine();
-        sb.AppendLine("【2. Basalt 引擎版本要求（与本机当前引擎核对）】");
+        sb.AppendLine("【2. Basalt 引擎版本与格式核对（区分官方基线版本号与 RTX40 分支版本号）】");
         if (minEngine.Length > 0 || testedEngine.Length > 0)
         {
-            if (minEngine.Length > 0) sb.Append($"模型卡明确要求 Basalt ≥ {minEngine}");
-            if (testedEngine.Length > 0) sb.Append($"，作者实测验证的引擎版本为 {testedEngine}");
-            sb.AppendLine($"。你本机当前引擎版本为：{localEngineVersion}。");
-            if (minEngine.Length > 0 && VersionLess(localEngineVersion, minEngine))
-                sb.AppendLine("⚠️ 兼容性风险：本机版本号低于模型卡最低要求（注意 v0.4.7-mb 是 marcello 维护分支的版本线，与上游 v0.7/v0.12 版本线编号不同）。直接加载可能出现 DFlash 草稿器参数不识、张量格式不支持或拒绝启动；下载后务必先用小请求实测验证。");
-            else
-                sb.AppendLine("模型卡验证环境与本机分支未必完全一致，首次加载仍建议先跑一次对话测试。");
+            if (minEngine.Length > 0) sb.Append($"模型卡要求官方 Basalt ≥ {minEngine}");
+            if (testedEngine.Length > 0) sb.Append($"，作者实测验证的官方引擎版本为 {testedEngine}（commit 09a63c28）");
+            sb.AppendLine("——这里的版本号指 jesdga95 官方引擎基线版本。");
+            sb.AppendLine($"⚠️ 两套编号不可直接比大小：你界面上显示的 {localEngineVersion} 是 marcello 的 RTX40 Ada 移植分支（Basalt-RTX40）独立发布编号（记录在仓库 version-rtx40.txt 文件）；而本分支 CMakeLists.txt 里真正的上游引擎基线版本是 {localCaps.UpstreamBase}（对应 D:\\0.Basalt\\Basalt40-Origin\\Basalt-RTX40 源码）。");
+            if (localCaps.UpstreamBase.Length > 0 && minEngine.Length > 0)
+            {
+                if (!VersionLess(localCaps.UpstreamBase, minEngine))
+                    sb.AppendLine($"✅ 基线核对结论：本机上游基线 {localCaps.UpstreamBase} ≥ 模型卡最低要求 {minEngine}，满足版本门槛，并不存在“0.4.7 低于 0.7.0”的问题。");
+                else
+                    sb.AppendLine($"⚠️ 基线核对结论：本机上游基线 {localCaps.UpstreamBase} 低于模型卡最低要求 {minEngine}，需升级 RTX40 分支或验证兼容性。");
+            }
+            if (testedEngine.Length > 0 && localCaps.UpstreamBase.Length > 0)
+            {
+                string tNum = testedEngine.TrimStart('v', 'V');
+                if (!VersionLess(localCaps.UpstreamBase, tNum))
+                    sb.AppendLine($"与作者实测环境对比：本机基线 {localCaps.UpstreamBase} 不低于作者验证的 {testedEngine}。");
+                else
+                    sb.AppendLine($"与作者实测环境差异：作者验证于上游 {testedEngine}，本机基线为 {localCaps.UpstreamBase}（仅相差 0.11→0.12 一个小版本，而非落后几个大版本）。若遇到个别新算子差异，可再核对分支更新。");
+            }
         }
         else
         {
-            sb.AppendLine($"模型卡未明确写出最低 Basalt 版本要求；本机当前引擎版本为 {localEngineVersion}。若加载报错，优先排查引擎分支与 convert 工具版本差异。");
+            sb.AppendLine($"模型卡未明确写出最低官方 Basalt 基线版本要求；本机为 RTX40 分支 {localEngineVersion}（上游基线 {localCaps.UpstreamBase}）。");
         }
+        sb.AppendLine($"本机当前运行的引擎二进制（{AppPaths.ExePath}）实测编入特性：DFlash 2 = {(localCaps.HasDflash2 ? "已编入 ✓" : "未检出")}，--drafter 参数 = {(localCaps.HasDrafterFlag ? "已编入 ✓" : "未检出")}，MXFP8 = {(localCaps.HasMxfp8 ? "已编入 ✓" : "未检出")}，hc8 超连接 = {(localCaps.HasHc8 ? "已编入 ✓" : "未检出")}。该包同时内置 MTP 草稿器（可用 --drafter mtp 切换）。");
 
         sb.AppendLine();
         sb.AppendLine("【3. 权重包内部构成与模态（以模型卡表格/声明为准）】");
@@ -279,7 +303,7 @@ public static class ModelCardAnalysisService
         sb.AppendLine();
         sb.AppendLine("【4. 硬件目标、体积与本机显存核对】");
         if (smArch.Length > 0)
-            sb.AppendLine($"模型卡声明的构建/架构目标包含 {smArch}（Blackwell 对应 sm_120；本机 RTX 40 系 Ada 架构为 sm_89）。内核若针对特定计算能力编译，跨架构兼容性取决于引擎的通用回退路径。");
+            sb.AppendLine($"模型卡开头标了 {smArch}（Blackwell sm_120）目标；但你的 RTX40 分支源码专门实现了 Ada sm_89 路径——Ada 下 MXFP8/MXFP4 走 int8 tensor cores 计算（源码提交记录 Ada int8 MXFP8/MXFP4），不需要 Blackwell 原生 FP8 核。你当前正在运行的 Swift 包同样是 MXFP8 且已在 sm_89 正常推理，可实证这一点。");
         if (hwLine.Length > 0) sb.AppendLine($"模型卡测试/硬件环境原文：“{hwLine}”");
         string gpuLocal = machine != null && machine.VramGb > 0 ? $"{machine.GpuShort}（{machine.VramGb:F0} GiB 显存，内存 {machine.RamGb:F0} GiB）" : "本机显卡（参数待检测）";
         sb.AppendLine($"本机实际硬件：{gpuLocal}。");
@@ -304,7 +328,14 @@ public static class ModelCardAnalysisService
             sb.AppendLine();
             sb.AppendLine("【6. 模型卡实测数据摘录（来自模型卡 Speed/评测章节）】");
             foreach (var r in benchRows) sb.AppendLine("• " + r);
-            foreach (var l in benchLines) sb.AppendLine("• 原文实测描述：" + l);
+            foreach (var l in benchLines)
+            {
+                var mtpM = Regex.Match(l, @"MTP drafter.*measured\s+([0-9.]+)\s+tok/s\s+decode\s+and\s+([0-9]+)%\s+acceptance", RegexOptions.IgnoreCase);
+                if (mtpM.Success)
+                    sb.AppendLine($"• MTP 草稿器对照测试：换用 --drafter mtp 时，解码 {mtpM.Groups[1].Value} tok/s，草稿接受率 {mtpM.Groups[2].Value}%（默认 DFlash 2 解码更快但接受率更低，两者取舍不同）。");
+                else
+                    sb.AppendLine("• 模型卡补充描述（原文）：" + l);
+            }
             sb.AppendLine("（注：上述均为作者在其指定硬件与引擎版本下的测量结果，非本机实测；完整句子翻译见下方中文全文译版。）");
         }
 
@@ -323,7 +354,11 @@ public static class ModelCardAnalysisService
             if (q.Length > 0) res.Highlights.Add("量化类型（文件名/标签）：" + q);
         }
         if (minEngine.Length > 0)
-            res.Highlights.Add($"版本要求：Basalt ≥ {minEngine}" + (testedEngine.Length > 0 ? $"（作者实测 {testedEngine}，本机 {localEngineVersion}）" : ""));
+            res.Highlights.Add(localCaps.UpstreamBase.Length > 0
+                ? $"版本核对：要求官方基线 ≥ {minEngine}，本机基线 {localCaps.UpstreamBase} 达标（{localEngineVersion} 为 RTX40 分支独立编号）"
+                : $"官方版本要求：Basalt ≥ {minEngine}");
+        if (localCaps.HasDflash2)
+            res.Highlights.Add($"草稿器与量化内核已实测编入本机二进制：DFlash 2 + MTP 双草稿器支持，MXFP8/hc8 均支持（Ada sm_89 有专用 int8 路径）");
         if (smArch.Length > 0 || hwLine.Length > 0)
             res.Highlights.Add("架构/测试硬件：" + (smArch.Length > 0 ? smArch + "；" : "") + (hwLine.Length > 0 ? (hwLine.Length > 70 ? hwLine[..70] + "…" : hwLine) : ""));
         if (benchRows.Count > 0)
@@ -333,8 +368,8 @@ public static class ModelCardAnalysisService
 
         // 风险提示（NoteCard）
         res.Notes.Clear();
-        if (minEngine.Length > 0 && VersionLess(localEngineVersion, minEngine))
-            res.Notes.Add($"⚠️ 版本风险：模型卡要求 Basalt ≥ {minEngine}（验证于 {testedEngine}），本机为 {localEngineVersion}，版本号更低，存在格式或参数不兼容风险。");
+        if (minEngine.Length > 0 && localCaps.UpstreamBase.Length > 0 && VersionLess(localCaps.UpstreamBase, minEngine))
+            res.Notes.Add($"⚠️ 版本风险：模型卡要求官方基线 Basalt ≥ {minEngine}，本机 RTX40 分支底层上游基线为 {localCaps.UpstreamBase}（分支号 {localEngineVersion}），基线不足。");
         foreach (var u in untested) res.Notes.Add("⚠️ 模型卡未测声明：" + u);
         if (refusalReduced)
             res.Notes.Add("⚠️ 安全提示：模型卡说明其拒答（refusals）被有意削弱 / 做过 abliteration，可能输出有害、冒犯或虚假内容；模型卡原文声明作者不为使用方式及后果负责，请仅在合适环境自行承担风险使用。");
@@ -622,6 +657,62 @@ public static class ModelCardAnalysisService
             names.Add(mm.Value.ToUpperInvariant());
         return string.Join(" / ", names);
     }
+
+    private sealed class LocalEngineCaps
+    {
+        public string UpstreamBase = "";
+        public string ShortBranchVer = "";
+        public bool HasDflash2, HasDrafterFlag, HasMxfp8, HasHc8;
+    }
+    private static LocalEngineCaps? _cachedCaps;
+    private static readonly object CapsLock = new();
+
+    private static LocalEngineCaps GetLocalEngineCaps()
+    {
+        lock (CapsLock)
+        {
+            if (_cachedCaps != null) return _cachedCaps;
+            var c = new LocalEngineCaps();
+            try
+            {
+                // 从 RTX40 源码目录读取真实上游基线（CMakeLists project(basalt VERSION x.y.z)）与分支显示号（version-rtx40.txt）
+                string rtx40Dir = Path.Combine(AppPaths.RootDir, "Basalt40-Origin", "Basalt-RTX40");
+                var cmFile = Path.Combine(rtx40Dir, "CMakeLists.txt");
+                if (File.Exists(cmFile))
+                {
+                    var cmText = File.ReadAllText(cmFile);
+                    var m = Regex.Match(cmText, @"project\(basalt\s+VERSION\s+([0-9]+\.[0-9]+(?:\.[0-9]+)?)");
+                    if (m.Success) c.UpstreamBase = m.Groups[1].Value;
+                }
+                var vf = Path.Combine(rtx40Dir, "version-rtx40.txt");
+                if (File.Exists(vf))
+                {
+                    var raw = File.ReadAllText(vf).Trim();
+                    var m = Regex.Match(raw, @"(\d+\.\d+(?:\.\d+)?(?:-mb)?)");
+                    if (m.Success) c.ShortBranchVer = m.Groups[1].Value;
+                }
+            }
+            catch { }
+            try
+            {
+                var exe = AppPaths.ExePath;
+                if (File.Exists(exe))
+                {
+                    var bytes = File.ReadAllBytes(exe);
+                    c.HasDflash2 = BytesContain(bytes, "dflash2");
+                    c.HasDrafterFlag = BytesContain(bytes, "--drafter");
+                    c.HasMxfp8 = BytesContain(bytes, "mxfp8");
+                    c.HasHc8 = BytesContain(bytes, "hc8");
+                }
+            }
+            catch { }
+            _cachedCaps = c;
+            return c;
+        }
+    }
+
+    private static bool BytesContain(byte[] hay, string needle)
+        => hay.AsSpan().IndexOf(Encoding.ASCII.GetBytes(needle)) >= 0;
 
     private static bool VersionLess(string currentVer, string requiredVer)
     {

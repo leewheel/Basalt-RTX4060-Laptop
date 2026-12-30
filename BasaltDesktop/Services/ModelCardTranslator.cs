@@ -24,7 +24,7 @@ public static class ModelCardTranslator
     private static HttpClient CreateHttp()
     {
         var h = new HttpClientHandler { UseProxy = false };
-        return new HttpClient(h) { Timeout = TimeSpan.FromSeconds(180) };
+        return new HttpClient(h) { Timeout = TimeSpan.FromMinutes(8) };
     }
 
     private static string CacheDir
@@ -228,17 +228,15 @@ public static class ModelCardTranslator
         }
 
         var idleDeadline = DateTime.UtcNow.AddMinutes(8);
+        // 记录未成功段，单段失败不中止整篇，最后统一汇总以便断点续翻
+        var failedIdx = new List<int>();
         for (int i = 0; i < chunks.Count; i++)
         {
             ct.ThrowIfCancellationRequested();
             if (TryReadChunkCache(chunks[i], out _)) continue;
 
-            // 代码块直接落盘为原文，不调模型
-            if (chunks[i].TrimStart().StartsWith("```"))
-            {
-                WriteChunkCache(chunks[i], chunks[i].Trim());
-                continue;
-            }
+            // 代码块无需模型翻译
+            if (chunks[i].TrimStart().StartsWith("```")) continue;
 
             if (!allowBusy)
             {
@@ -247,57 +245,60 @@ public static class ModelCardTranslator
                     ct.ThrowIfCancellationRequested();
                     var (pText, pDone, pTotal, _) = GetCachedProgress(chunks);
                     await onProgress(pText,
-                        $"引擎正在处理你的 Agent / 对话请求。为了不抢推理槽位、不打断长上下文缓存，剩余段落（已完成 {pDone}/{pTotal}）正在等空闲窗口自动继续…（也可点右上角「立即翻译全文」强制开始）",
+                        $"引擎正在处理你的 Agent / 对话请求。为了不抢推理槽位、不打断长上下文缓存，剩余段落（已完成 {pDone}/{pTotal}）正在等空闲窗口自动继续…（也可点右上角按钮立即翻译）",
                         pDone, pTotal, false).ConfigureAwait(false);
                     if (DateTime.UtcNow > idleDeadline)
                     {
-                        await onProgress(pText, $"引擎持续繁忙，后台自动翻译已暂停（已完成 {pDone}/{pTotal} 段并保存）。空闲后点「立即翻译全文」可继续。", pDone, pTotal, false).ConfigureAwait(false);
+                        await onProgress(pText, $"引擎持续繁忙，后台自动翻译已暂停（已完成 {pDone}/{pTotal} 段并保存）。空闲后点击按钮可继续。", pDone, pTotal, false).ConfigureAwait(false);
                         return;
                     }
                     await Task.Delay(TimeSpan.FromSeconds(12), ct).ConfigureAwait(false);
                 }
             }
 
-            // 翻译当前段（失败重试 1 次）
+            // 翻译当前段（最多尝试 3 次，流式接收避免排队期间连接空闲被掐断）
             string? translated = null;
             string lastErr = "";
-            for (int attempt = 0; attempt < 2 && translated == null; attempt++)
+            for (int attempt = 0; attempt < 3 && translated == null; attempt++)
             {
                 try
                 {
-                    var (t, err) = await TranslateOneChunkAsync(port, modelId!, chunks[i], ct).ConfigureAwait(false);
+                    var (t, err) = await TranslateOneChunkStreamAsync(port, modelId!, chunks[i], ct).ConfigureAwait(false);
                     if (t != null) translated = t;
                     else lastErr = err ?? "未知错误";
                 }
                 catch (OperationCanceledException) { throw; }
-                catch (Exception ex) { lastErr = ex.Message; }
-                if (translated == null && attempt == 0)
-                    await Task.Delay(TimeSpan.FromSeconds(3), ct).ConfigureAwait(false);
+                catch (Exception ex) { lastErr = ex.InnerException != null ? $"{ex.Message}（{ex.InnerException.Message}）" : ex.Message; }
+                if (translated == null && attempt < 2)
+                    await Task.Delay(TimeSpan.FromSeconds(4 * (attempt + 1)), ct).ConfigureAwait(false);
             }
 
             if (translated != null)
                 WriteChunkCache(chunks[i], translated);
             else
             {
-                var (pText, pDone, pTotal, _) = GetCachedProgress(chunks);
-                await onProgress(pText, $"第 {i + 1} 段翻译未能完成（{lastErr}）。已完成 {pDone}/{pTotal} 段并已保存缓存，点击「立即翻译全文」可从断点继续。", pDone, pTotal, false).ConfigureAwait(false);
-                return;
+                failedIdx.Add(i);
             }
 
             var (nText, nDone, nTotal, nAll) = GetCachedProgress(chunks);
             await onProgress(nText, nAll
                 ? $"✅ 模型卡全文中文译版已完成（共 {nTotal} 段，已缓存到本机）。"
-                : $"正在逐段翻译模型卡… 已完成 {nDone}/{nTotal} 段（{modelId}）", nDone, nTotal, nAll).ConfigureAwait(false);
+                : $"正在逐段翻译模型卡… 已完成 {nDone}/{nTotal} 段（{modelId}）{(failedIdx.Count > 0 ? $"，{failedIdx.Count} 段暂未成功" : "")}", nDone, nTotal, nAll).ConfigureAwait(false);
         }
+
+        var (fText, fDone, fTotal, fAll) = GetCachedProgress(chunks);
+        await onProgress(fText, fAll
+            ? $"✅ 模型卡全文中文译版已完成（共 {fTotal} 段，全部缓存在本机，下次点开秒加载）。"
+            : $"本轮完成 {fDone}/{fTotal} 段译文并已缓存；仍有 {failedIdx.Count} 段在引擎高负载下未成功，点「继续翻译」只补这些缺失段。", fDone, fTotal, fAll).ConfigureAwait(false);
     }
 
-    private static async Task<(string? Text, string? Error)> TranslateOneChunkAsync(int port, string modelId, string chunk, CancellationToken ct)
+    private static async Task<(string? Text, string? Error)> TranslateOneChunkStreamAsync(int port, string modelId, string chunk, CancellationToken ct)
     {
         int maxTokens = Math.Clamp((int)(chunk.Length * 2.3) + 300, 700, 3200);
         var payload = new
         {
             model = modelId,
-            stream = false,
+            stream = true,
             max_tokens = maxTokens,
             temperature = 0.2,
             chat_template_kwargs = new { enable_thinking = false },
@@ -317,21 +318,46 @@ public static class ModelCardTranslator
             Content = new StringContent(json, Encoding.UTF8, "application/json"),
         };
         AddAuth(req);
-        using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false);
-        string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode)
-            return (null, $"HTTP {(int)resp.StatusCode}：{body[..Math.Min(120, body.Length)]}");
+        {
+            string eb = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            return (null, $"HTTP {(int)resp.StatusCode}：{eb[..Math.Min(120, eb.Length)]}");
+        }
 
-        using var doc = JsonDocument.Parse(body);
-        if (!doc.RootElement.TryGetProperty("choices", out var choices) || choices.GetArrayLength() == 0)
-            return (null, "响应无 choices");
-        var msg = choices[0].GetProperty("message");
-        string? content = msg.TryGetProperty("content", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString() : null;
-        if (string.IsNullOrWhiteSpace(content)) return (null, "模型返回空内容");
+        using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        var sb = new StringBuilder();
+        string finishReason = "";
+        while (true)
+        {
+            string? line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
+            if (line == null) break;
+            if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
+            string data = line[5..].Trim();
+            if (data.Length == 0) continue;
+            if (data == "[DONE]") break;
+            try
+            {
+                using var d = JsonDocument.Parse(data);
+                if (!d.RootElement.TryGetProperty("choices", out var ch) || ch.GetArrayLength() == 0) continue;
+                var c0 = ch[0];
+                if (c0.TryGetProperty("delta", out var del) && del.ValueKind == JsonValueKind.Object &&
+                    del.TryGetProperty("content", out var c) && c.ValueKind == JsonValueKind.String)
+                {
+                    sb.Append(c.GetString());
+                }
+                if (c0.TryGetProperty("finish_reason", out var fr) && fr.ValueKind == JsonValueKind.String)
+                    finishReason = fr.GetString() ?? "";
+            }
+            catch { }
+        }
 
-        content = Regex.Replace(content, @"<think>[\s\S]*?</think>", "").Trim();
+        string content = Regex.Replace(sb.ToString(), @"<think>[\s\S]*?</think>", "").Trim();
         content = Regex.Replace(content, @"^(?:中文)?(?:译文|翻译结果)\s*[:：]\s*\n?", "");
-        // 如果模型把整段包进 ```markdown ... ``` 且原段不是代码段，剥掉外层壳
+        if (finishReason.Length == 0)
+            return (null, "流式连接在结束前中断（未收到 finish_reason），将重试");
+
         if (!chunk.TrimStart().StartsWith("```"))
         {
             var wrap = Regex.Match(content, @"\A```(?:markdown|md)?\s*\n([\s\S]*?)\n```\z");
