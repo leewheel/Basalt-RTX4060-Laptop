@@ -115,6 +115,10 @@ public partial class ModelsView : UserControl
     private bool _cardLoaded, _guideLoaded;
     private string? _cardText, _cardErr, _guideText, _guideErr;
     private FrameworkElement? _cardEl, _guideEl;
+    private CancellationTokenSource? _zhCts;
+    private string _zhRepoKey = "";
+    private string? _zhReadme;
+    private int _zhRunId;
 
     private DateTime _lastDirInfo = DateTime.MinValue;
 
@@ -684,7 +688,7 @@ public partial class ModelsView : UserControl
     {
         SpecChips.Children.Clear();
         AddChip(ModelCatalog.TypeLabel(m.Type), accent: true);
-        if (m.MaxContext > 0) AddChip($"上下文 {m.MaxContext:N0} tokens");
+        if (m.MaxContext > 0) AddChip(m.ContextIsReference ? $"上下文参考 {m.MaxContext:N0}（同基座）" : $"上下文 {m.MaxContext:N0} tokens");
         if (m.Input.Count > 0) AddChip("输入：" + ModelCatalog.Modality(m.Input));
         if (m.MaxGpus > 1) AddChip($"多卡：最多 {m.MaxGpus} 张"); else if (m.MaxGpus == 1) AddChip("单卡");
         if (m.Type.Equals("moe", StringComparison.OrdinalIgnoreCase))
@@ -803,6 +807,23 @@ public partial class ModelsView : UserControl
         _cardLoaded = _guideLoaded = false;
         _cardText = _cardErr = _guideText = _guideErr = null;
         _cardEl = _guideEl = null;
+        _zhCts?.Cancel();
+        _zhCts?.Dispose();
+        _zhCts = new CancellationTokenSource();
+        _zhRepoKey = m.Repo ?? "";
+        _zhReadme = null;
+        _zhRunId++;
+        if (string.IsNullOrEmpty(_zhRepoKey))
+        {
+            ZhCard.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            ZhCard.Visibility = Visibility.Visible;
+            ZhHost.Content = null;
+            ZhStatus.Text = "正在拉取 Hugging Face README 原文…";
+            TranslateZhBtn.IsEnabled = false;
+        }
         ShowDocTab();
         _ = LoadCardAsync(m, _reqId);
         _ = LoadGuideAsync(m, _reqId);
@@ -814,6 +835,10 @@ public partial class ModelsView : UserControl
 
     private void ShowLocalModel(CatalogModel m)
     {
+        _zhCts?.Cancel();
+        _zhCts = null;
+        _zhRepoKey = "";
+        ZhCard.Visibility = Visibility.Collapsed;
         var l = _localModels.FirstOrDefault(x => ("local:" + x.File).Equals(m.Id, StringComparison.OrdinalIgnoreCase));
         if (l == null)
         {
@@ -1830,6 +1855,95 @@ public partial class ModelsView : UserControl
         if (req != _reqId) return;
         _cardLoaded = true; _cardText = text; _cardErr = err; _cardEl = null;
         if (TabCard.IsChecked == true) ShowDocTab();
+        HandleReadmeForZhIntro(m, req, text, err);
+    }
+
+    // ================= 基于 README 原文的深度中文介绍 + 全文译版 =================
+
+    private void HandleReadmeForZhIntro(CatalogModel m, int req, string? text, string? err)
+    {
+        if (string.IsNullOrEmpty(m.Repo) || ZhCard == null) return;
+        if (req != _reqId || !string.Equals(_zhRepoKey, m.Repo, StringComparison.OrdinalIgnoreCase)) return;
+
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            ZhStatus.Text = "未获取到 README 原文：" + (string.IsNullOrWhiteSpace(err) ? "该仓库可能未提供 README 文件" : err);
+            if (m.Id.StartsWith("hf:", StringComparison.OrdinalIgnoreCase))
+            {
+                DetailSummary.Text = "未能读取该仓库的 Hugging Face 模型卡（README）原文（" + (string.IsNullOrWhiteSpace(err) ? "仓库可能无 README 或镜像请求失败" : err) + "）。为了不误导你，这里不再输出按名称猜测的模板介绍；请点右上角「在 Hugging Face 查看」直接核实原仓库。";
+            }
+            return;
+        }
+
+        _zhReadme = text;
+        bool isRecentDynamic = m.Id.StartsWith("hf:", StringComparison.OrdinalIgnoreCase);
+        if (isRecentDynamic)
+        {
+            try
+            {
+                var recent = _recentModels.FirstOrDefault(r => string.Equals(r.Repo, m.Repo, StringComparison.OrdinalIgnoreCase));
+                var analysis = ModelCardAnalysisService.Analyze(m.Repo, text, m, recent, App.Server?.Version ?? "", _machine, _intro);
+                var newIntro = ModelCardAnalysisService.ApplyToCatalogModel(m, _intro, analysis);
+                ModelCatalog.DynamicIntros[m.Id] = newIntro;
+                _intro = newIntro;
+                DetailTagline.Text = newIntro.Tagline;
+                DetailSummary.Text = newIntro.Summary;
+                HighlightPanel.Children.Clear();
+                foreach (var h in newIntro.Highlights) HighlightPanel.Children.Add(BuildBullet(h));
+                HighlightCard.Visibility = newIntro.Highlights.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+                DetailNote.Text = newIntro.Note;
+                NoteCard.Visibility = string.IsNullOrWhiteSpace(newIntro.Note) ? Visibility.Collapsed : Visibility.Visible;
+                BuildChips(m);
+                RenderComparison();
+            }
+            catch (Exception ex)
+            {
+                ZhStatus.Text = "模型卡本地解析出现异常（不影响下方原文）：" + ex.Message;
+            }
+        }
+
+        if (_zhCts == null) return;
+        var token = _zhCts.Token;
+        int runId = ++_zhRunId;
+        _ = RunZhTranslationSafeAsync(m.Repo, text, allowBusy: false, req, runId, token);
+    }
+
+    private async Task RunZhTranslationSafeAsync(string repo, string readme, bool allowBusy, int req, int runId, CancellationToken token)
+    {
+        try
+        {
+            await ModelCardTranslator.RunTranslationAsync(repo, readme, allowBusy,
+                (md, status, done, total, all) =>
+                {
+                    return Dispatcher.InvokeAsync(() =>
+                    {
+                        if (token.IsCancellationRequested || runId != _zhRunId || req != _reqId ||
+                            !string.Equals(_zhRepoKey, repo, StringComparison.OrdinalIgnoreCase)) return;
+                        ZhHost.Content = string.IsNullOrWhiteSpace(md) ? null : MarkdownView.Build(md);
+                        ZhStatus.Text = status;
+                        TranslateZhBtn.Content = done > 0 && !all ? $"立即翻译剩余（{done}/{total}）" : "立即翻译全文";
+                        TranslateZhBtn.IsEnabled = true;
+                    }).Task;
+                }, token).ConfigureAwait(true);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            if (!token.IsCancellationRequested)
+                ZhStatus.Text = "翻译任务异常中断（已完成的段落已缓存）：" + ex.Message + " 可点击按钮重试。";
+        }
+    }
+
+    private void TranslateZhNow_Click(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrEmpty(_zhRepoKey) || string.IsNullOrEmpty(_zhReadme) || _selected == null) return;
+        _zhCts?.Cancel();
+        _zhCts?.Dispose();
+        _zhCts = new CancellationTokenSource();
+        int runId = ++_zhRunId;
+        TranslateZhBtn.IsEnabled = false;
+        ZhStatus.Text = "手动模式：开始逐段翻译模型卡（已缓存的段落直接复用，不重复翻译）…";
+        _ = RunZhTranslationSafeAsync(_zhRepoKey, _zhReadme, allowBusy: true, _reqId, runId, _zhCts.Token);
     }
 
     private async Task LoadGuideAsync(CatalogModel m, int req)

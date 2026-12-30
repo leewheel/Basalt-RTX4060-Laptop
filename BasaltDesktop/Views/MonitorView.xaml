@@ -75,18 +75,62 @@
 
                     <Grid Margin="0,14,0,0">
                         <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="86"/>
+                            <ColumnDefinition Width="92"/>
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        <TextBlock Grid.Column="0" Text="接口地址" Style="{StaticResource Dim}" VerticalAlignment="Center"/>
+                        <TextBlock Grid.Column="0" Text="本机地址" Style="{StaticResource Dim}" VerticalAlignment="Center"/>
                         <TextBox Grid.Column="1" x:Name="ApiUrlBox" IsReadOnly="True" BorderThickness="0" Background="Transparent" Foreground="{DynamicResource TextBrush}" FontFamily="Consolas" FontSize="13" Padding="0" VerticalAlignment="Center" IsTabStop="False"/>
                         <Button Grid.Column="2" Style="{StaticResource BtnGhost}" Content="复制地址" Click="CopyApiUrl_Click"/>
                     </Grid>
 
                     <Grid Margin="0,8,0,0">
                         <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="86"/>
+                            <ColumnDefinition Width="92"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="局域网地址" Style="{StaticResource Dim}" VerticalAlignment="Center"/>
+                        <TextBox Grid.Column="1" x:Name="LanUrlBox" IsReadOnly="True" BorderThickness="0" Background="Transparent" Foreground="{DynamicResource GreenBrush}" FontFamily="Consolas" FontWeight="SemiBold" FontSize="13" Padding="0" VerticalAlignment="Center" IsTabStop="False"/>
+                        <StackPanel Grid.Column="2" Orientation="Horizontal">
+                            <ComboBox x:Name="LanNicCombo" Style="{StaticResource Combo}" Width="178" Margin="0,0,8,0" MinHeight="30" FontSize="12" DisplayMemberPath="ShortDisplay" VerticalAlignment="Center"
+                                      SelectionChanged="LanNicCombo_SelectionChanged" ToolTip="切换局域网网卡（已自动过滤 VMware / DriveSim 等虚拟网卡）"/>
+                            <Button Style="{StaticResource BtnGhost}" Content="复制地址" Click="CopyLanUrl_Click"/>
+                        </StackPanel>
+                    </Grid>
+
+                    <Grid Margin="0,8,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="92"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="端口" Style="{StaticResource Dim}" VerticalAlignment="Center"/>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal">
+                            <TextBox x:Name="LanPortBox" IsReadOnly="True" BorderThickness="0" Background="Transparent" Foreground="{DynamicResource TextBrush}" FontFamily="Consolas" FontSize="13" Padding="0" Width="48" VerticalAlignment="Center" IsTabStop="False"/>
+                            <TextBlock x:Name="LanNetStatusText" Foreground="{DynamicResource TextFaintBrush}" FontSize="12" VerticalAlignment="Center" TextWrapping="Wrap"/>
+                            <Button x:Name="EnableLanHostBtn" Style="{StaticResource BtnGhost}" Content="开启局域网监听" Margin="8,0,0,0" Visibility="Collapsed" Click="EnableLanHost_Click" ToolTip="把当前配置的 server.host 改为 0.0.0.0 并保存（保存后需点击上方「重启」生效）"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="2" Orientation="Horizontal">
+                            <Button Style="{StaticResource BtnGhost}" Content="复制端口" Click="CopyPort_Click"/>
+                            <Button x:Name="FixFirewallBtn" Style="{StaticResource BtnGhost}" Content="放行防火墙" Margin="6,0,0,0" Click="FixFirewall_Click" ToolTip="添加/启用 Windows 防火墙 TCP 端口入站允许规则（需管理员确认）"/>
+                        </StackPanel>
+                    </Grid>
+
+                    <Grid Margin="0,8,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="92"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="模型名称" Style="{StaticResource Dim}" VerticalAlignment="Center"/>
+                        <TextBox Grid.Column="1" x:Name="ApiModelBox" IsReadOnly="True" BorderThickness="0" Background="Transparent" Foreground="{DynamicResource TextBrush}" FontFamily="Consolas" FontSize="13" Padding="0" VerticalAlignment="Center" IsTabStop="False"/>
+                        <Button Grid.Column="2" Style="{StaticResource BtnGhost}" Content="复制模型名" Click="CopyModel_Click"/>
+                    </Grid>
+
+                    <Grid Margin="0,8,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="92"/>
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
@@ -96,12 +140,15 @@
                     </Grid>
 
                     <TextBlock x:Name="ApiHintText" Style="{StaticResource Faint}" TextWrapping="Wrap" Margin="0,10,0,0" LineHeight="19"
-                               Text="OpenAI 兼容：POST /v1/chat/completions  ·  Anthropic 兼容：POST /v1/messages  ·  请求头 Authorization: Bearer &lt;API Key&gt;（Anthropic 用 x-api-key）  ·  统计 / 控制台：http://127.0.0.1:8090/"/>
-                    <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
-                        <Button Style="{StaticResource BtnGhost}" Content="复制 curl 示例（OpenAI）" Click="CopyCurl_Click"/>
-                        <Button Style="{StaticResource BtnGhost}" Content="复制 地址 + Key" Click="CopyAddrKey_Click" Margin="8,0,0,0"/>
-                        <TextBlock x:Name="ApiCopiedText" Foreground="{DynamicResource GreenBrush}" FontSize="12.5" VerticalAlignment="Center" Margin="10,0,0,0"/>
-                    </StackPanel>
+                               Text="OpenAI 兼容 Base URL 需含 /v1（POST .../v1/chat/completions）；Anthropic 兼容填根地址（POST .../v1/messages）。请求头 Authorization: Bearer &lt;API Key&gt;（Anthropic 用 x-api-key）。"/>
+                    <WrapPanel Margin="0,10,0,0">
+                        <Button x:Name="CopyAllInfoBtn" Style="{StaticResource BtnPrimary}" Content="一键复制全部连接信息" Click="CopyAllInfo_Click" Margin="0,0,8,6"/>
+                        <Button Style="{StaticResource BtnGhost}" Content="复制 curl 示例" Click="CopyCurl_Click" Margin="0,0,8,6" ToolTip="使用当前选中的局域网地址、端口与模型名称生成可直接运行的 curl 命令"/>
+                        <Button Style="{StaticResource BtnGhost}" Content="复制 Python 示例" Click="CopyPy_Click" Margin="0,0,8,6" ToolTip="复制 OpenAI Python SDK 调用示例（含当前局域网地址、Key 与模型名）"/>
+                        <Button Style="{StaticResource BtnGhost}" Content="复制 地址 + Key" Click="CopyAddrKey_Click" Margin="0,0,8,6"/>
+                        <Button Style="{StaticResource BtnGhost}" Content="刷新网络信息" Click="RefreshNetInfo_Click" Margin="0,0,8,6"/>
+                        <TextBlock x:Name="ApiCopiedText" Foreground="{DynamicResource GreenBrush}" FontSize="12.5" VerticalAlignment="Center" Margin="6,0,0,6"/>
+                    </WrapPanel>
                 </StackPanel>
             </Border>
 

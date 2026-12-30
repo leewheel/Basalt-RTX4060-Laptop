@@ -11,6 +11,8 @@ public sealed class CatalogModel
     public string Name { get; set; } = "";
     public string Type { get; set; } = "";              // moe / dense / hybrid
     public int MaxContext { get; set; }
+    [JsonIgnore]
+    public bool ContextIsReference { get; set; }   // 上下文数字仅来自同系列基座参考，非本仓库模型卡声明
     public List<string> Input { get; set; } = new();    // text / image / audio / video
     public int MaxGpus { get; set; }
     public bool ExpertsInRam { get; set; }

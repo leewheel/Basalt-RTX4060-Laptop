@@ -211,6 +211,7 @@ public static class RecentModelService
             Name = r.Repo.Split('/').Last().Replace(".basalt", "", StringComparison.OrdinalIgnoreCase),
             Type = type,
             MaxContext = ctx,
+            ContextIsReference = ctx > 0,
             Input = input,
             MaxGpus = baseM?.MaxGpus ?? 1,
             ExpertsInRam = baseM?.ExpertsInRam ?? true,
@@ -276,24 +277,11 @@ public static class RecentModelService
 
         string totalText = r.Files.Count > 0 ? $"{r.Files.Count} 个 .basalt 权重文件，单文件 {SizeText(r.Files.Min(f => f.Size))} ~ {SizeText(r.Files.Max(f => f.Size))}" : "暂未读到 .basalt 文件";
         var sb = new StringBuilder();
-        sb.Append($"{r.Repo} 是 Hugging Face 用户「{r.Repo.Split('/')[0]}」发布的 Basalt 相关模型仓库，属于{kind}。");
-        sb.Append($"仓库首次创建时间：{r.CreatedAt.ToLocalTime():yyyy-MM-dd HH:mm}（本地时间）；最后更新时间：{r.UpdatedAt.ToLocalTime():yyyy-MM-dd HH:mm}（{AgeText(r.UpdatedAt)}）。");
-        sb.Append("需要注意：Hugging Face 的 lastModified 表示仓库最后一次提交时间，既可能是换了权重，也可能只是改了 README 或配置，不能一概当作新模型发布；下方同时列出首次创建时间方便你区分。\n\n");
-        sb.Append($"仓库标签：{tagsText}。\n\n");
-        if (baseM != null)
-        {
-            sb.Append($"按名称匹配到本机模型目录中的同系列基座「{baseM.Name}」：");
-            sb.Append(baseIntro?.Tagline ?? ModelCatalog.TypeLabel(baseM.Type));
-            sb.Append($"。上下文与输入模态参考同系列信息标为 {ModelCatalog.Modality(m.Input)}" + (m.MaxContext > 0 ? $" / {m.MaxContext:N0} tokens" : "") + "，具体微调改动仍需以下方模型卡说明为准。");
-        }
-        else
-        {
-            sb.Append("该基座暂未收录进 Basalt 官方 models.json，属于社区独立新模型/衍生模型，因此不会假装它已有官方支持：请结合下方真实权重文件名、模型卡说明以及当前 Basalt 内核版本判断兼容性。");
-        }
-        sb.Append("\n\n");
-        if (features.Count > 0) sb.Append("特征判断：" + string.Join("；", features) + "。\n\n");
-        sb.Append("本仓库实际存在的可下载权重：" + totalText + "；下方「本机适配评估」和每个文件的「适配建议」已经按你的 8GB 显存 + 96GB 内存逐档计算能否运行和预期速度。\n\n");
-        sb.Append("更原始的英文仓库说明可直接点本页底部文档区的「模型卡」标签查看，或点右上角「在 Hugging Face 查看」。");
+        sb.AppendLine($"仓库 {r.Repo}：首次创建 {r.CreatedAt.ToLocalTime():yyyy-MM-dd HH:mm}，最后更新 {r.UpdatedAt.ToLocalTime():yyyy-MM-dd HH:mm}（{AgeText(r.UpdatedAt)}）。");
+        sb.AppendLine("提示：Hugging Face 的 lastModified 只代表仓库最后一次提交时间（改权重或改 README 都会刷新），不等同于新模型发布。");
+        sb.AppendLine($"已核验仓库内存在 {totalText}。{tagsText}");
+        sb.AppendLine();
+        sb.AppendLine("正在拉取该仓库的 Hugging Face 模型卡（README）原文… 读取完成后，这里会自动替换为基于模型卡逐层格式表、上游血缘、引擎版本要求、实测数据和未测声明的深度中文分析；下方同步展示模型卡原文的完整中文译版（不再使用按名称猜测的模板介绍）。");
 
         var highlights = new List<string>
         {

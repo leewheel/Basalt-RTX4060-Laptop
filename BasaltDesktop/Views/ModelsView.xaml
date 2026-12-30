@@ -124,6 +124,22 @@
                             </StackPanel>
                         </Border>
 
+                        <!-- 模型卡原文中文全文译版（属于中文介绍区，位于对比卡上方） -->
+                        <Border x:Name="ZhCard" Style="{StaticResource Card}" Margin="0,16,0,0" Padding="16,13" Visibility="Collapsed">
+                            <StackPanel>
+                                <DockPanel Margin="0,0,0,4">
+                                    <StackPanel Orientation="Horizontal" DockPanel.Dock="Right">
+                                        <Button x:Name="TranslateZhBtn" Style="{StaticResource BtnGhost}" Content="立即翻译全文" Click="TranslateZhNow_Click" Padding="10,3" FontSize="12" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                    <TextBlock Text="模型卡原文 · 中文全文译版" Style="{StaticResource CardTitle}" VerticalAlignment="Center"/>
+                                </DockPanel>
+                                <TextBlock Text="逐段完整翻译自上方 Hugging Face 模型卡 README（非摘要省略），代码与运行命令保留原文。为避免抢占你的 Agent 推理槽位，自动翻译在引擎空闲间隙执行，译文逐段落盘缓存。"
+                                           Style="{StaticResource Faint}" TextWrapping="Wrap" Margin="0,4,0,8" LineHeight="18"/>
+                                <TextBlock x:Name="ZhStatus" Style="{StaticResource Faint}" Foreground="{DynamicResource TextDimBrush}" TextWrapping="Wrap" Margin="0,0,0,8" LineHeight="18"/>
+                                <ContentControl x:Name="ZhHost" Focusable="False"/>
+                            </StackPanel>
+                        </Border>
+
                         <!-- 与当前运行模型的逐项对比 -->
                         <Border x:Name="CompareCard" Style="{StaticResource Card}" Margin="0,16,0,0" Padding="16,13">
                             <StackPanel>

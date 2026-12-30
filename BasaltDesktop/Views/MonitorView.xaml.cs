@@ -120,6 +120,10 @@ public partial class MonitorView : UserControl
 
     // ---------------------------------------------------------------- API 接入信息（地址 / API Key / 一键复制）
 
+    private List<LanOption> _lanOptions = new();
+    private string _selectedLanIp = "";
+    private bool _lanInfoBusy;
+
     private void RefreshApiInfo()
     {
         string baseUrl = $"http://127.0.0.1:{App.Api.Port}";
@@ -134,7 +138,77 @@ public partial class MonitorView : UserControl
         ApiStatusText.Text = ready
             ? (h != null && h.ApiKey ? "引擎已就绪 · 密钥校验已开启" : "引擎已就绪 · 无密钥模式")
             : (App.Server.State is EngineState.Starting or EngineState.Loading ? "引擎加载中…（启动完成后生效）" : "引擎未启动（启动后以下信息生效）");
-        ApiHintText.Text = $"OpenAI 兼容：POST {baseUrl}/v1/chat/completions  ·  Anthropic 兼容：POST {baseUrl}/v1/messages  ·  请求头 Authorization: Bearer <API Key>（Anthropic 用 x-api-key）  ·  控制台 / 统计：{baseUrl}/";
+        _ = RefreshLanInfoAsync(false);
+    }
+
+    private async Task RefreshLanInfoAsync(bool forceFirewall)
+    {
+        if (_lanInfoBusy) return;
+        _lanInfoBusy = true;
+        try
+        {
+            var cfg = CurrentConfig();
+            var options = LanConnectHelper.GetLanOptions();
+            string sig = string.Join("|", options.Select(o => o.Ip));
+            string oldSig = string.Join("|", _lanOptions.Select(o => o.Ip));
+            if (sig != oldSig)
+            {
+                _lanOptions = options;
+                LanNicCombo.ItemsSource = _lanOptions;
+            }
+            if (string.IsNullOrEmpty(_selectedLanIp) || !_lanOptions.Any(o => o.Ip == _selectedLanIp))
+                _selectedLanIp = LanConnectHelper.PickDefaultIp(_lanOptions);
+            var sel = _lanOptions.FirstOrDefault(o => o.Ip == _selectedLanIp);
+            LanNicCombo.SelectedItem = sel;
+
+            int port = LanConnectHelper.ResolvePort(cfg);
+            string model = LanConnectHelper.ResolveModelName(cfg);
+            LanPortBox.Text = port.ToString();
+            ApiModelBox.Text = model;
+            UpdateLanUrlBoxes();
+
+            var ls = LanConnectHelper.GetListenerStatus(port);
+            string host = LanConnectHelper.ReadServerHost(cfg?.FullPath);
+            bool hostLanOk = host is "0.0.0.0" or "::" or "*";
+            bool needLanListen = (!ls.ListenAny && ls.ListenLoopback && ls.PortListening) || (!hostLanOk);
+            EnableLanHostBtn.Visibility = needLanListen ? Visibility.Visible : Visibility.Collapsed;
+            EnableLanHostBtn.Content = needLanListen ? "开启局域网监听 (0.0.0.0)" : "开启局域网监听";
+
+            string listenText = ls.ListenAny
+                ? $"监听 0.0.0.0:{port}（局域网可达）"
+                : (ls.PortListening ? $"仅监听本机回环 :{port}（局域网暂不可达）" : $"端口 {port} 暂未监听（引擎未启动）");
+
+            var fw = await LanConnectHelper.CheckFirewallAsync(port, forceFirewall);
+            LanNetStatusText.Text = $"{listenText}  ·  {fw.Text}";
+            LanNetStatusText.Foreground = (ls.ListenAny && fw.Allowed)
+                ? (Brush)FindResource("GreenBrush")
+                : (Brush)FindResource("WarnFgBrush");
+        }
+        finally { _lanInfoBusy = false; }
+    }
+
+    private int CurrentPortValue()
+        => int.TryParse(LanPortBox.Text, out var p) && p > 0 ? p : App.Api.Port;
+
+    private void UpdateLanUrlBoxes()
+    {
+        if (string.IsNullOrEmpty(_selectedLanIp)) return;
+        int port = CurrentPortValue();
+        string root = $"http://{_selectedLanIp}:{port}";
+        LanUrlBox.Text = root + "/v1";
+        var opt = _lanOptions.FirstOrDefault(o => o.Ip == _selectedLanIp);
+        if (opt != null) LanUrlBox.ToolTip = opt.Hint + "（" + opt.Display + "）";
+        LanNicCombo.ToolTip = opt?.Hint ?? "切换局域网网卡";
+        ApiHintText.Text = $"局域网其它设备填「局域网地址」（{root}）；OpenAI 兼容 Base URL 需含 /v1（POST {root}/v1/chat/completions），Anthropic 兼容填根地址（POST {root}/v1/messages）。请求头 Authorization: Bearer <API Key>（Anthropic 用 x-api-key）  ·  控制台 {root}/";
+    }
+
+    private void LanNicCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (LanNicCombo.SelectedItem is LanOption opt)
+        {
+            _selectedLanIp = opt.Ip;
+            UpdateLanUrlBoxes();
+        }
     }
 
     private void ShowApiCopied(string msg)
@@ -156,28 +230,68 @@ public partial class MonitorView : UserControl
         }
     }
 
-    private void CopyApiUrl_Click(object sender, RoutedEventArgs e) => TryCopy(ApiUrlBox.Text, "接口地址");
+    private void CopyApiUrl_Click(object sender, RoutedEventArgs e) => TryCopy(ApiUrlBox.Text, "本机接口地址");
+
+    private void CopyLanUrl_Click(object sender, RoutedEventArgs e) => TryCopy(LanUrlBox.Text, "局域网接口地址");
+
+    private void CopyPort_Click(object sender, RoutedEventArgs e) => TryCopy(LanPortBox.Text, "端口");
+
+    private void CopyModel_Click(object sender, RoutedEventArgs e) => TryCopy(ApiModelBox.Text, "模型名称");
+
+    private void CopyAllInfo_Click(object sender, RoutedEventArgs e)
+        => TryCopy(LanConnectHelper.FormatFullInfo(_selectedLanIp, CurrentPortValue(), ApiModelBox.Text, AppPaths.ReadApiKey()), "全部连接信息");
+
+    private void CopyPy_Click(object sender, RoutedEventArgs e)
+        => TryCopy(LanConnectHelper.FormatPython(_selectedLanIp, CurrentPortValue(), ApiModelBox.Text, AppPaths.ReadApiKey()), " Python 示例");
+
+    private void RefreshNetInfo_Click(object sender, RoutedEventArgs e)
+    {
+        _ = RefreshLanInfoAsync(true);
+        ShowApiCopied(" 已刷新网络信息");
+    }
+
+    private void EnableLanHost_Click(object sender, RoutedEventArgs e)
+    {
+        var cfg = CurrentConfig();
+        if (cfg == null || !File.Exists(cfg.FullPath)) { ShowApiCopied("未找到当前配置文件"); return; }
+        try
+        {
+            LanConnectHelper.SetServerHostLan(cfg.FullPath);
+            App.ReloadConfigs();
+            LanNetStatusText.Text = "已把配置 server.host 改为 0.0.0.0 ✓ 请点击上方「重启」使局域网监听生效";
+            LanNetStatusText.Foreground = (Brush)FindResource("GreenBrush");
+            EnableLanHostBtn.Visibility = Visibility.Collapsed;
+            ShowApiCopied(" 已开启局域网监听配置（重启引擎后生效）");
+        }
+        catch (Exception ex) { ShowApiCopied("修改配置失败：" + ex.Message); }
+    }
+
+    private async void FixFirewall_Click(object sender, RoutedEventArgs e)
+    {
+        int port = CurrentPortValue();
+        FixFirewallBtn.IsEnabled = false;
+        try
+        {
+            var (ok, msg) = await LanConnectHelper.AllowFirewallAsync(port);
+            ShowApiCopied(" " + msg);
+            LanNetStatusText.Text = msg;
+            LanNetStatusText.Foreground = ok ? (Brush)FindResource("GreenBrush") : (Brush)FindResource("TextFaintBrush");
+        }
+        finally { FixFirewallBtn.IsEnabled = true; }
+    }
 
     private void CopyApiKey_Click(object sender, RoutedEventArgs e) => TryCopy(AppPaths.ReadApiKey(), " API Key");
 
     private void CopyCurl_Click(object sender, RoutedEventArgs e)
     {
-        string baseUrl = $"http://127.0.0.1:{App.Api.Port}";
-        string key = AppPaths.ReadApiKey();
-        var cfg = CurrentConfig();
-        string alias = !string.IsNullOrEmpty(App.Server.Health?.Model)
-            ? App.Server.Health!.Model
-            : (cfg != null && !string.IsNullOrEmpty(cfg.Alias) ? cfg.Alias : "default");
-        string auth = key.Length > 0 ? $"-H \"Authorization: Bearer {key}\" " : "";
-        string curl = $"curl {baseUrl}/v1/chat/completions -H \"Content-Type: application/json\" {auth}-d \"{{\\\"model\\\":\\\"{alias}\\\",\\\"messages\\\":[{{\\\"role\\\":\\\"user\\\",\\\"content\\\":\\\"你好\\\"}}]}}\"";
-        TryCopy(curl, " curl 示例");
+        TryCopy(LanConnectHelper.FormatCurl(_selectedLanIp, CurrentPortValue(), ApiModelBox.Text, AppPaths.ReadApiKey()), " curl 示例（局域网地址）");
     }
 
     private void CopyAddrKey_Click(object sender, RoutedEventArgs e)
     {
-        string baseUrl = $"http://127.0.0.1:{App.Api.Port}";
+        string localBase = $"http://127.0.0.1:{CurrentPortValue()}";
         string key = AppPaths.ReadApiKey();
-        string text = $"Base URL (OpenAI): {baseUrl}/v1\nBase URL (Anthropic): {baseUrl}\nAPI Key: {(key.Length > 0 ? key : "（未设置）")}";
+        string text = $"模型名称: {ApiModelBox.Text}\n局域网 Base URL (OpenAI): {LanUrlBox.Text}\n本机 Base URL (OpenAI): {localBase}/v1\nAPI Key: {(key.Length > 0 ? key : "（未设置）")}";
         TryCopy(text, " 地址 + Key");
     }
 

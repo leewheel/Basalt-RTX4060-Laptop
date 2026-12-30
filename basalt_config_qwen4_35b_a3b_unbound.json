@@ -3,9 +3,20 @@
   "models": [
     {
       "model": "models/Qwen4-35B-A3B-Unbound-Basalt/Qwen4-35B-A3B-Unbound-Q8_0.basalt",
-      "alias": "Qwen4-35B-A3B-Unbound"
+      "alias": "Qwen4-35B-A3B-Unbound",
+      "gpu": "0",
+      "kv": "nvfp4",
+      "max-context": 409600,
+      "vision": "dynamic"
     }
   ],
+  "engine": {
+    "resident-experts": true,
+    "ple-io": "ram",
+    "vram-reserve-mib": 700,
+    "ram-reserve-mib": 4096,
+    "fit-max-tokens": true
+  },
   "server": {
     "host": "0.0.0.0",
     "port": 8090

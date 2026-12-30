@@ -606,6 +606,7 @@ def body_reading(shared):
                                 continue
                             if gone:
                                 if not done.is_set():
+                                    print(f"[server] client watcher cancel (selector EOF): {self.path} peer={getattr(self, 'client_address', None)}", flush=True)
                                     cancel.set()
                                 return
                             # Unread bytes sit in the receive buffer (trailing data or pipelined request):
@@ -617,8 +618,9 @@ def body_reading(shared):
                                 return
                             sel.register(sock, selectors.EVENT_READ)
                     return
-                except (ConnectionError, TimeoutError):
+                except (ConnectionError, TimeoutError) as e:
                     if not done.is_set():
+                        print(f"[server] client watcher cancel (exc): {self.path} {type(e).__name__}: {e}", flush=True)
                         cancel.set()
                     return
                 except (OSError, ValueError, TypeError):

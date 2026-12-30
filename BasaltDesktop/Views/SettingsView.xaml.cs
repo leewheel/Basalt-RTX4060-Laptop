@@ -161,6 +161,149 @@ public partial class SettingsView : UserControl
         AboutEngineText.Text = $"项目：{BasaltServer.BrandName}  ·  引擎版本：{(string.IsNullOrEmpty(engineVer) ? "未知" : engineVer)}  ·  当前端口 {App.Api.Port}";
         UpdateThemeSelection();
         _loaded = true;
+        _ = RefreshRemoteCardAsync(false);
+    }
+
+    private List<LanOption> _remoteOptions = new();
+    private string _remoteSelectedIp = "";
+    private bool _remoteBusy;
+
+    private async System.Threading.Tasks.Task RefreshRemoteCardAsync(bool forceFirewall)
+    {
+        if (_remoteBusy) return;
+        _remoteBusy = true;
+        try
+        {
+            var cfg = App.Configs.FirstOrDefault(c => c.FileName == App.Settings.ConfigFile) ?? App.Configs.FirstOrDefault();
+            var options = LanConnectHelper.GetLanOptions();
+            string sig = string.Join("|", options.Select(o => o.Ip));
+            string oldSig = string.Join("|", _remoteOptions.Select(o => o.Ip));
+            if (sig != oldSig)
+            {
+                _remoteOptions = options;
+                RemoteNicCombo.ItemsSource = _remoteOptions;
+            }
+            if (string.IsNullOrEmpty(_remoteSelectedIp) || !_remoteOptions.Any(o => o.Ip == _remoteSelectedIp))
+                _remoteSelectedIp = LanConnectHelper.PickDefaultIp(_remoteOptions);
+            RemoteNicCombo.SelectedItem = _remoteOptions.FirstOrDefault(o => o.Ip == _remoteSelectedIp);
+
+            int port = LanConnectHelper.ResolvePort(cfg);
+            string model = LanConnectHelper.ResolveModelName(cfg);
+            string key = AppPaths.ReadApiKey();
+            RemotePortBox.Text = port.ToString();
+            RemoteModelBox.Text = model;
+            RemoteKeyBox.Text = key.Length > 0 ? key : "（未设置 API Key）";
+            RemoteKeyBox.Foreground = key.Length > 0 ? (System.Windows.Media.Brush)FindResource("WarnFgBrush") : (System.Windows.Media.Brush)FindResource("TextFaintBrush");
+            UpdateRemoteUrlBoxes();
+
+            var ls = LanConnectHelper.GetListenerStatus(port);
+            string host = LanConnectHelper.ReadServerHost(cfg?.FullPath);
+            bool hostLanOk = host is "0.0.0.0" or "::" or "*";
+            bool needLanListen = (!ls.ListenAny && ls.ListenLoopback && ls.PortListening) || (!hostLanOk);
+            RemoteEnableLanBtn.Visibility = needLanListen ? Visibility.Visible : Visibility.Collapsed;
+
+            string listenText = ls.ListenAny
+                ? $"监听状态：0.0.0.0:{port}（已对所有网卡开放，局域网可连接）"
+                : (ls.PortListening ? $"监听状态：仅本机回环 :{port}（其它电脑连不上，请点下方「开启局域网监听」后重启引擎）" : $"监听状态：端口 {port} 暂未监听（引擎未启动，启动后即可远程连接）");
+            var fw = await LanConnectHelper.CheckFirewallAsync(port, forceFirewall);
+            RemoteNetStatusText.Text = $"{listenText}  ·  {fw.Text}";
+            RemoteNetStatusText.Foreground = (ls.ListenAny || !ls.PortListening) && fw.Allowed
+                ? (System.Windows.Media.Brush)FindResource("TextFaintBrush")
+                : (System.Windows.Media.Brush)FindResource("WarnFgBrush");
+        }
+        finally { _remoteBusy = false; }
+    }
+
+    private int RemotePortValue() => int.TryParse(RemotePortBox.Text, out var p) && p > 0 ? p : App.Api.Port;
+
+    private void UpdateRemoteUrlBoxes()
+    {
+        if (string.IsNullOrEmpty(_remoteSelectedIp)) return;
+        string root = $"http://{_remoteSelectedIp}:{RemotePortValue()}";
+        RemoteBaseUrlBox.Text = root + "/v1";
+        RemoteAnthropicBox.Text = root;
+    }
+
+    private void RemoteNicCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (RemoteNicCombo.SelectedItem is LanOption opt)
+        {
+            _remoteSelectedIp = opt.Ip;
+            UpdateRemoteUrlBoxes();
+        }
+    }
+
+    private void ShowRemoteCopied(string msg)
+    {
+        RemoteCopiedText.Text = msg;
+        var t = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.6) };
+        t.Tick += (_, _) => { t.Stop(); if (RemoteCopiedText.Text == msg) RemoteCopiedText.Text = ""; };
+        t.Start();
+    }
+
+    private void TryCopyRemote(string text, string what)
+    {
+        if (string.IsNullOrEmpty(text)) return;
+        try { Clipboard.SetText(text); ShowRemoteCopied($"已复制{what} ✓"); }
+        catch
+        {
+            try { Clipboard.SetDataObject(text, true); ShowRemoteCopied($"已复制{what} ✓"); }
+            catch { ShowRemoteCopied("复制失败，请手动选中文本后按 Ctrl+C"); }
+        }
+    }
+
+    private void RefreshRemoteInfo_Click(object sender, RoutedEventArgs e)
+    {
+        _ = RefreshRemoteCardAsync(true);
+        ShowRemoteCopied("已刷新网络信息 ✓");
+    }
+
+    private void CopyRemoteUrl_Click(object sender, RoutedEventArgs e) => TryCopyRemote(RemoteBaseUrlBox.Text, "接口地址");
+
+    private void CopyRemotePort_Click(object sender, RoutedEventArgs e) => TryCopyRemote(RemotePortBox.Text, "端口");
+
+    private void CopyRemoteAnthropic_Click(object sender, RoutedEventArgs e) => TryCopyRemote(RemoteAnthropicBox.Text, " Anthropic 根地址");
+
+    private void CopyRemoteModel_Click(object sender, RoutedEventArgs e) => TryCopyRemote(RemoteModelBox.Text, "模型名称");
+
+    private void CopyRemoteKey_Click(object sender, RoutedEventArgs e) => TryCopyRemote(AppPaths.ReadApiKey(), " API Key");
+
+    private void CopyRemoteAll_Click(object sender, RoutedEventArgs e)
+        => TryCopyRemote(LanConnectHelper.FormatFullInfo(_remoteSelectedIp, RemotePortValue(), RemoteModelBox.Text, AppPaths.ReadApiKey()), "全部连接信息");
+
+    private void CopyRemoteCurl_Click(object sender, RoutedEventArgs e)
+        => TryCopyRemote(LanConnectHelper.FormatCurl(_remoteSelectedIp, RemotePortValue(), RemoteModelBox.Text, AppPaths.ReadApiKey()), " curl 示例");
+
+    private void CopyRemotePy_Click(object sender, RoutedEventArgs e)
+        => TryCopyRemote(LanConnectHelper.FormatPython(_remoteSelectedIp, RemotePortValue(), RemoteModelBox.Text, AppPaths.ReadApiKey()), " Python 示例");
+
+    private void RemoteEnableLan_Click(object sender, RoutedEventArgs e)
+    {
+        var cfg = App.Configs.FirstOrDefault(c => c.FileName == App.Settings.ConfigFile) ?? App.Configs.FirstOrDefault();
+        if (cfg == null || !File.Exists(cfg.FullPath)) { ShowRemoteCopied("未找到当前配置文件"); return; }
+        try
+        {
+            LanConnectHelper.SetServerHostLan(cfg.FullPath);
+            App.ReloadConfigs();
+            RemoteEnableLanBtn.Visibility = Visibility.Collapsed;
+            RemoteNetStatusText.Text = "已把当前配置的 server.host 改为 0.0.0.0 并保存 ✓ 请前往「引擎」页点击「重启」使监听生效。";
+            RemoteNetStatusText.Foreground = (System.Windows.Media.Brush)FindResource("GreenBrush");
+            ShowRemoteCopied("已写入局域网监听配置 ✓");
+        }
+        catch (Exception ex) { ShowRemoteCopied("修改配置失败：" + ex.Message); }
+    }
+
+    private async void RemoteFixFw_Click(object sender, RoutedEventArgs e)
+    {
+        RemoteFixFwBtn.IsEnabled = false;
+        try
+        {
+            var (ok, msg) = await LanConnectHelper.AllowFirewallAsync(RemotePortValue());
+            ShowRemoteCopied(" " + msg);
+            RemoteNetStatusText.Text = msg;
+            RemoteNetStatusText.Foreground = ok ? (System.Windows.Media.Brush)FindResource("GreenBrush") : (System.Windows.Media.Brush)FindResource("WarnFgBrush");
+        }
+        finally { RemoteFixFwBtn.IsEnabled = true; }
     }
 
     private void CopyKey_Click(object sender, RoutedEventArgs e)

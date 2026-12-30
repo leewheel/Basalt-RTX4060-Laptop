@@ -151,6 +151,92 @@
 
             <Border Style="{StaticResource Card}" Margin="0,18,0,0">
                 <StackPanel>
+                    <DockPanel>
+                        <Button DockPanel.Dock="Right" Style="{StaticResource BtnGhost}" Content="刷新网络信息" Click="RefreshRemoteInfo_Click" VerticalAlignment="Center"/>
+                        <TextBlock Text="远程连接（局域网 / 异地组网）" Style="{StaticResource CardTitle}" VerticalAlignment="Center"/>
+                    </DockPanel>
+
+                    <Grid Margin="0,12,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="116"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="网卡 / 地址来源" Style="{StaticResource Dim}" VerticalAlignment="Center"/>
+                        <ComboBox Grid.Column="1" x:Name="RemoteNicCombo" Style="{StaticResource Combo}" HorizontalAlignment="Left" MinWidth="360" MaxWidth="520" DisplayMemberPath="Display"
+                                  SelectionChanged="RemoteNicCombo_SelectionChanged" VerticalAlignment="Center"/>
+                        <TextBlock Grid.Column="2" Style="{StaticResource Faint}" VerticalAlignment="Center" Text="默认选 Wi-Fi；异地组网可选 ZeroTier"/>
+                    </Grid>
+
+                    <Grid Margin="0,8,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="116"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="接口地址 (OpenAI)" Style="{StaticResource Dim}" VerticalAlignment="Center"/>
+                        <TextBox Grid.Column="1" x:Name="RemoteBaseUrlBox" IsReadOnly="True" BorderThickness="0" Background="Transparent" Foreground="{DynamicResource GreenBrush}" FontWeight="SemiBold" FontFamily="Consolas" FontSize="13" Padding="0" VerticalAlignment="Center" IsTabStop="False"/>
+                        <Button Grid.Column="2" Style="{StaticResource BtnGhost}" Content="复制接口地址" Click="CopyRemoteUrl_Click"/>
+                    </Grid>
+
+                    <Grid Margin="0,8,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="116"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="端口" Style="{StaticResource Dim}" VerticalAlignment="Center"/>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal">
+                            <TextBox x:Name="RemotePortBox" IsReadOnly="True" BorderThickness="0" Background="Transparent" Foreground="{DynamicResource TextBrush}" FontFamily="Consolas" FontSize="13" Padding="0" Width="52" VerticalAlignment="Center" IsTabStop="False"/>
+                            <TextBlock Text="Anthropic 根地址：" Style="{StaticResource Faint}" VerticalAlignment="Center" Margin="10,0,0,0"/>
+                            <TextBox x:Name="RemoteAnthropicBox" IsReadOnly="True" BorderThickness="0" Background="Transparent" Foreground="{DynamicResource TextBrush}" FontFamily="Consolas" FontSize="12.5" Padding="0" VerticalAlignment="Center" IsTabStop="False"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="2" Orientation="Horizontal">
+                            <Button Style="{StaticResource BtnGhost}" Content="复制端口" Click="CopyRemotePort_Click"/>
+                            <Button Style="{StaticResource BtnGhost}" Content="复制 Anthropic" Margin="6,0,0,0" Click="CopyRemoteAnthropic_Click"/>
+                        </StackPanel>
+                    </Grid>
+
+                    <Grid Margin="0,8,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="116"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="模型名称 (model)" Style="{StaticResource Dim}" VerticalAlignment="Center"/>
+                        <TextBox Grid.Column="1" x:Name="RemoteModelBox" IsReadOnly="True" BorderThickness="0" Background="Transparent" Foreground="{DynamicResource TextBrush}" FontFamily="Consolas" FontSize="13" Padding="0" VerticalAlignment="Center" IsTabStop="False"/>
+                        <Button Grid.Column="2" Style="{StaticResource BtnGhost}" Content="复制模型名" Click="CopyRemoteModel_Click"/>
+                    </Grid>
+
+                    <Grid Margin="0,8,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="116"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="API Key" Style="{StaticResource Dim}" VerticalAlignment="Center"/>
+                        <TextBox Grid.Column="1" x:Name="RemoteKeyBox" IsReadOnly="True" BorderThickness="0" Background="Transparent" Foreground="{DynamicResource WarnFgBrush}" FontFamily="Consolas" FontSize="13" Padding="0" VerticalAlignment="Center" TextWrapping="Wrap" IsTabStop="False"/>
+                        <Button Grid.Column="2" Style="{StaticResource BtnGhost}" Content="复制 Key" Click="CopyRemoteKey_Click"/>
+                    </Grid>
+
+                    <TextBlock x:Name="RemoteNetStatusText" Style="{StaticResource Faint}" TextWrapping="Wrap" Margin="0,10,0,0" LineHeight="19"/>
+
+                    <WrapPanel Margin="0,10,0,0">
+                        <Button x:Name="CopyRemoteAllBtn" Style="{StaticResource BtnPrimary}" Content="一键复制全部连接信息" Click="CopyRemoteAll_Click" Margin="0,0,8,6"/>
+                        <Button Style="{StaticResource BtnGhost}" Content="复制 curl 示例" Click="CopyRemoteCurl_Click" Margin="0,0,8,6"/>
+                        <Button Style="{StaticResource BtnGhost}" Content="复制 Python 示例" Click="CopyRemotePy_Click" Margin="0,0,8,6"/>
+                        <Button x:Name="RemoteEnableLanBtn" Style="{StaticResource BtnGhost}" Content="开启局域网监听 (0.0.0.0)" Visibility="Collapsed" Click="RemoteEnableLan_Click" Margin="0,0,8,6"/>
+                        <Button x:Name="RemoteFixFwBtn" Style="{StaticResource BtnGhost}" Content="放行防火墙端口" Click="RemoteFixFw_Click" Margin="0,0,8,6"/>
+                        <TextBlock x:Name="RemoteCopiedText" Foreground="{DynamicResource GreenBrush}" FontSize="12.5" VerticalAlignment="Center" Margin="6,0,0,6"/>
+                    </WrapPanel>
+
+                    <TextBlock Style="{StaticResource Faint}" TextWrapping="Wrap" Margin="0,4,0,0" LineHeight="19"
+                               Text="提示：同一 Wi-Fi 下的手机 / 平板 / 其它电脑选 Wi-Fi 局域网地址；跨公网设备请让对方加入同一 ZeroTier 网络并选 ZeroTier 地址。OpenAI 客户端填接口地址（含 /v1），Anthropic 客户端填根地址。"/>
+                </StackPanel>
+            </Border>
+
+            <Border Style="{StaticResource Card}" Margin="0,18,0,0">
+                <StackPanel>
                     <TextBlock Text="关于" Style="{StaticResource CardTitle}" Margin="0,0,0,10"/>
                     <TextBlock x:Name="AboutEngineText" Style="{StaticResource Dim}" Margin="0,2"/>
                     <TextBlock Text="Basalt 桌面控制台 1.0.0  ·  WPF + WebView2" Style="{StaticResource Dim}" Margin="0,2"/>
