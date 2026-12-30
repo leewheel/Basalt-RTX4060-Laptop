@@ -333,6 +333,13 @@ public sealed class BasaltApi
 
         using var content = new StringContent(json, Encoding.UTF8, "application/json");
         using var request = NewRequest(HttpMethod.Post, "/v1/chat/completions", content);
+        request.Headers.Accept.Clear();
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        // 服务端响应为 HTTP/1.0 流式关闭连接；不复用池化连接，避免拿到响应头后立刻 EOF 的竞态。
+        request.Headers.ConnectionClose = true;
+        request.Headers.TryAddWithoutValidation("Cache-Control", "no-cache");
+
         using var resp = await _stream.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
 
         if (!resp.IsSuccessStatusCode)
@@ -343,8 +350,7 @@ public sealed class BasaltApi
             try
             {
                 using var ed = JsonDocument.Parse(errBody);
-                if (ed.RootElement.TryGetProperty("error", out var eo) && eo.ValueKind == JsonValueKind.Object && eo.TryGetProperty("message", out var em))
-                    msg = em.GetString() ?? msg;
+                msg = ExtractErrorMessage(ed.RootElement, msg);
             }
             catch { if (!string.IsNullOrWhiteSpace(errBody)) msg += " " + errBody.Trim(); }
             result.Error = msg;
@@ -352,10 +358,65 @@ public sealed class BasaltApi
             return result;
         }
 
+        string mediaType = resp.Content.Headers.ContentType?.MediaType ?? "";
+        string reqId = resp.Headers.TryGetValues("X-Request-Id", out var ridVals) ? string.Join(",", ridVals) : "";
+
+        // 兼容服务端未按 text/event-stream 返回、而是直接返回普通 JSON 的情况（旧客户端会跳过所有非 data: 行导致空回复）。
+        if (!mediaType.Equals("text/event-stream", StringComparison.OrdinalIgnoreCase))
+        {
+            string rawBody = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            result.TotalSec = sw.Elapsed.TotalSeconds;
+            try
+            {
+                using var doc = JsonDocument.Parse(rawBody);
+                var root = doc.RootElement;
+                if (root.TryGetProperty("error", out _))
+                {
+                    result.Error = ExtractErrorMessage(root, "HTTP 200 返回了错误 JSON");
+                    return result;
+                }
+                ParseUsageAndTimings(root, result);
+                string contentText = "", reasonText = "";
+                if (root.TryGetProperty("choices", out var chs) && chs.ValueKind == JsonValueKind.Array && chs.GetArrayLength() > 0)
+                {
+                    var ch = chs[0];
+                    if (ch.TryGetProperty("finish_reason", out var fr) && fr.ValueKind == JsonValueKind.String) result.FinishReason = fr.GetString();
+                    if (ch.TryGetProperty("message", out var msgEl) && msgEl.ValueKind == JsonValueKind.Object)
+                    {
+                        contentText = ExtractText(msgEl, "content");
+                        reasonText = ExtractReason(msgEl);
+                    }
+                    else if (ch.TryGetProperty("delta", out var dEl) && dEl.ValueKind == JsonValueKind.Object)
+                    {
+                        contentText = ExtractText(dEl, "content");
+                        reasonText = ExtractReason(dEl);
+                    }
+                    else if (ch.TryGetProperty("text", out var tEl) && tEl.ValueKind == JsonValueKind.String)
+                    {
+                        contentText = tEl.GetString() ?? "";
+                    }
+                }
+                if (contentText.Length > 0 || reasonText.Length > 0)
+                {
+                    result.Content = contentText;
+                    result.Reasoning = reasonText;
+                    result.TtftSec = sw.Elapsed.TotalSeconds;
+                    onDelta?.Invoke(new ChatDelta { Content = contentText.Length > 0 ? contentText : null, Reasoning = reasonText.Length > 0 ? reasonText : null });
+                    return result;
+                }
+            }
+            catch (JsonException) { }
+            result.Error = $"引擎返回了非流式响应（Content-Type={mediaType}，HTTP {(int)resp.StatusCode}），但未包含可用回复内容。响应片段：{Snippet(rawBody)}";
+            return result;
+        }
+
         await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
         using var reader = new StreamReader(stream, Encoding.UTF8);
         var sbContent = new StringBuilder();
         var sbReason = new StringBuilder();
+        var otherLines = new StringBuilder();
+        int lineCount = 0, dataCount = 0;
+        bool sawDone = false;
 
         while (true)
         {
@@ -365,11 +426,29 @@ public sealed class BasaltApi
             catch (OperationCanceledException) { throw; }
             catch (Exception ex) { result.Error = ex.Message; break; }
             if (line == null) break;
-            if (line.Length == 0) continue;
-            if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
-            var data = line.Substring(5).Trim();
-            if (data == "[DONE]") break;
+            lineCount++;
+            string trimmed = line.Trim();
+            if (trimmed.Length == 0 || trimmed.StartsWith(":")) continue;   // 空行 / SSE 注释心跳
+            if (!trimmed.StartsWith("data:", StringComparison.Ordinal))
+            {
+                if (otherLines.Length < 1200) otherLines.AppendLine(trimmed);
+                // 个别实现会把 error JSON 混在非 data: 行里发出来，尝试接住
+                if (trimmed.StartsWith("{", StringComparison.Ordinal) && trimmed.Contains("\"error\"", StringComparison.Ordinal))
+                {
+                    try
+                    {
+                        using var ed = JsonDocument.Parse(trimmed);
+                        result.Error = ExtractErrorMessage(ed.RootElement, "流内返回了错误 JSON");
+                        break;
+                    }
+                    catch (JsonException) { }
+                }
+                continue;
+            }
+            var data = trimmed.Substring(5).Trim();
+            if (data == "[DONE]") { sawDone = true; break; }
             if (data.Length == 0) continue;
+            dataCount++;
 
             try
             {
@@ -377,27 +456,13 @@ public sealed class BasaltApi
                 var root = doc.RootElement;
                 if (root.ValueKind != JsonValueKind.Object) continue;
 
-                if (root.TryGetProperty("error", out var err) && err.ValueKind == JsonValueKind.Object)
+                if (root.TryGetProperty("error", out var errProp))
                 {
-                    result.Error = Str(err, "message") ?? err.ToString();
+                    result.Error = ExtractErrorMessage(root, errProp.ToString());
                     break;
                 }
 
-                if (root.TryGetProperty("usage", out var u) && u.ValueKind == JsonValueKind.Object)
-                {
-                    if (u.TryGetProperty("prompt_tokens", out var pt) && pt.ValueKind == JsonValueKind.Number) result.PromptTokens = pt.GetInt32();
-                    if (u.TryGetProperty("completion_tokens", out var ctk) && ctk.ValueKind == JsonValueKind.Number) result.CompletionTokens = ctk.GetInt32();
-                    if (u.TryGetProperty("completion_tokens_details", out var cd) && cd.ValueKind == JsonValueKind.Object &&
-                        cd.TryGetProperty("reasoning_tokens", out var rt) && rt.ValueKind == JsonValueKind.Number)
-                        result.ReasoningTokens = rt.GetInt32();
-                }
-                if (root.TryGetProperty("timings", out var tm) && tm.ValueKind == JsonValueKind.Object)
-                {
-                    result.PredictedPerSec = Dbl(tm, "predicted_per_second");
-                    result.PromptPerSec = Dbl(tm, "prompt_per_second");
-                    result.PredictedMs = Dbl(tm, "predicted_ms");
-                    result.PromptMs = Dbl(tm, "prompt_ms");
-                }
+                ParseUsageAndTimings(root, result);
 
                 if (root.TryGetProperty("choices", out var chs) && chs.ValueKind == JsonValueKind.Array && chs.GetArrayLength() > 0)
                 {
@@ -406,19 +471,29 @@ public sealed class BasaltApi
                         result.FinishReason = fr.GetString();
                     if (ch.TryGetProperty("delta", out var d) && d.ValueKind == JsonValueKind.Object)
                     {
-                        string? c = null, r = null;
-                        if (d.TryGetProperty("content", out var ce) && ce.ValueKind == JsonValueKind.String) c = ce.GetString();
-                        if (d.TryGetProperty("reasoning_content", out var re) && re.ValueKind == JsonValueKind.String && (re.GetString() ?? "").Length > 0) r = re.GetString();
-                        else if (d.TryGetProperty("reasoning", out var re2) && re2.ValueKind == JsonValueKind.String && (re2.GetString() ?? "").Length > 0) r = re2.GetString();
+                        string c = ExtractText(d, "content");
+                        string r = ExtractReason(d);
 
-                        bool hasC = !string.IsNullOrEmpty(c);
-                        bool hasR = !string.IsNullOrEmpty(r);
+                        bool hasC = c.Length > 0;
+                        bool hasR = r.Length > 0;
                         if (hasC) sbContent.Append(c);
                         if (hasR) sbReason.Append(r);
                         if (hasC || hasR)
                         {
                             if (!first) { first = true; result.TtftSec = sw.Elapsed.TotalSeconds; }
                             onDelta?.Invoke(new ChatDelta { Content = hasC ? c : null, Reasoning = hasR ? r : null });
+                        }
+                    }
+                    else if (ch.TryGetProperty("message", out var mEl) && mEl.ValueKind == JsonValueKind.Object)
+                    {
+                        string c = ExtractText(mEl, "content");
+                        string r = ExtractReason(mEl);
+                        if (c.Length > 0 || r.Length > 0)
+                        {
+                            sbContent.Append(c);
+                            sbReason.Append(r);
+                            if (!first) { first = true; result.TtftSec = sw.Elapsed.TotalSeconds; }
+                            onDelta?.Invoke(new ChatDelta { Content = c.Length > 0 ? c : null, Reasoning = r.Length > 0 ? r : null });
                         }
                     }
                 }
@@ -430,7 +505,78 @@ public sealed class BasaltApi
         result.Content = sbContent.ToString();
         result.Reasoning = sbReason.ToString();
         result.TotalSec = sw.Elapsed.TotalSeconds;
+        if (string.IsNullOrEmpty(result.Error) && sbContent.Length == 0 && sbReason.Length == 0 &&
+            result.CompletionTokens == 0 && string.IsNullOrEmpty(result.FinishReason))
+        {
+            string info = $"HTTP {(int)resp.StatusCode}，共读取 {lineCount} 行（data 事件 {dataCount} 个），收到 [DONE]={sawDone}，用时 {result.TotalSec:F2}s";
+            if (!string.IsNullOrEmpty(reqId)) info += $"，请求ID={reqId}";
+            string extra = otherLines.Length > 0 ? $" 非 data 内容：{Snippet(otherLines.ToString())}" : "";
+            result.Error = $"服务端连接已结束，但没有返回任何回复内容（{info}）。可能是引擎流提前关闭、请求被中断或引擎正在重启/切模型；请重试一次，若反复出现请把下方信息发我排查。{extra}";
+        }
         return result;
+    }
+
+    private static string ExtractText(JsonElement obj, string name)
+    {
+        if (!obj.TryGetProperty(name, out var v)) return "";
+        if (v.ValueKind == JsonValueKind.String) return v.GetString() ?? "";
+        if (v.ValueKind == JsonValueKind.Array)
+        {
+            var sb = new StringBuilder();
+            foreach (var part in v.EnumerateArray())
+            {
+                if (part.ValueKind == JsonValueKind.String) sb.Append(part.GetString());
+                else if (part.ValueKind == JsonValueKind.Object && part.TryGetProperty("text", out var t) && t.ValueKind == JsonValueKind.String)
+                    sb.Append(t.GetString());
+            }
+            return sb.ToString();
+        }
+        return "";
+    }
+
+    private static string ExtractReason(JsonElement obj)
+    {
+        string r = ExtractText(obj, "reasoning_content");
+        if (r.Length > 0) return r;
+        return ExtractText(obj, "reasoning");
+    }
+
+    private static string ExtractErrorMessage(JsonElement root, string fallback)
+    {
+        if (root.TryGetProperty("error", out var e))
+        {
+            if (e.ValueKind == JsonValueKind.Object && e.TryGetProperty("message", out var m) && m.ValueKind == JsonValueKind.String)
+                return m.GetString() ?? fallback;
+            if (e.ValueKind == JsonValueKind.String) return e.GetString() ?? fallback;
+            return e.ToString();
+        }
+        if (root.TryGetProperty("message", out var topM) && topM.ValueKind == JsonValueKind.String) return topM.GetString() ?? fallback;
+        return fallback;
+    }
+
+    private static string Snippet(string s)
+    {
+        s = (s ?? "").Trim().Replace('\r', ' ').Replace('\n', ' ');
+        return s.Length > 500 ? s[..500] + "…" : s;
+    }
+
+    private static void ParseUsageAndTimings(JsonElement root, ChatResult result)
+    {
+        if (root.TryGetProperty("usage", out var u) && u.ValueKind == JsonValueKind.Object)
+        {
+            if (u.TryGetProperty("prompt_tokens", out var pt) && pt.ValueKind == JsonValueKind.Number) result.PromptTokens = pt.GetInt32();
+            if (u.TryGetProperty("completion_tokens", out var ctk) && ctk.ValueKind == JsonValueKind.Number) result.CompletionTokens = ctk.GetInt32();
+            if (u.TryGetProperty("completion_tokens_details", out var cd) && cd.ValueKind == JsonValueKind.Object &&
+                cd.TryGetProperty("reasoning_tokens", out var rt) && rt.ValueKind == JsonValueKind.Number)
+                result.ReasoningTokens = rt.GetInt32();
+        }
+        if (root.TryGetProperty("timings", out var tm) && tm.ValueKind == JsonValueKind.Object)
+        {
+            result.PredictedPerSec = Dbl(tm, "predicted_per_second");
+            result.PromptPerSec = Dbl(tm, "prompt_per_second");
+            result.PredictedMs = Dbl(tm, "predicted_ms");
+            result.PromptMs = Dbl(tm, "prompt_ms");
+        }
     }
 
     // ------------------------------------------------------------------ tiny json helpers

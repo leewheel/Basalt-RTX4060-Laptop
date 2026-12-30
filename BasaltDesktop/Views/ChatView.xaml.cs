@@ -1,7 +1,9 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 using BasaltDesktop.Controls;
@@ -28,6 +30,9 @@ public partial class ChatView : UserControl
     public ChatView()
     {
         InitializeComponent();
+        InputBox.GotKeyboardFocus += (_, _) => Placeholder.Visibility = Visibility.Collapsed;
+        InputBox.LostKeyboardFocus += (_, _) => UpdatePlaceholder();
+        TextCompositionManager.AddPreviewTextInputStartHandler(InputBox, (_, _) => Placeholder.Visibility = Visibility.Collapsed);
         _tick = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(140) };
         _tick.Tick += Tick_Tick;
         Loaded += (_, _) => EnsureInit();
@@ -266,14 +271,37 @@ public partial class ChatView : UserControl
     {
         if (e.Key == Key.Enter && (Keyboard.Modifiers & ModifierKeys.Shift) == 0)
         {
+            if (IsImeComposing()) return;   // 正在选拼音候选字时，回车交给输入法确认，不直接发送
             e.Handled = true;
             if (!_streaming) _ = SendAsync();
         }
     }
 
-    private void InputBox_TextChanged(object sender, TextChangedEventArgs e)
+    [DllImport("imm32.dll")] private static extern IntPtr ImmGetContext(IntPtr hWnd);
+    [DllImport("imm32.dll")] private static extern int ImmGetCompositionStringW(IntPtr hIMC, int dwIndex, IntPtr lpBuf, int dwBufLen);
+    [DllImport("imm32.dll")] private static extern bool ImmReleaseContext(IntPtr hWnd, IntPtr hIMC);
+
+    private bool IsImeComposing()
     {
-        Placeholder.Visibility = string.IsNullOrEmpty(InputBox.Text) ? Visibility.Visible : Visibility.Collapsed;
+        try
+        {
+            var win = Window.GetWindow(this);
+            if (win == null) return false;
+            IntPtr hwnd = new WindowInteropHelper(win).Handle;
+            IntPtr imc = ImmGetContext(hwnd);
+            if (imc == IntPtr.Zero) return false;
+            try { return ImmGetCompositionStringW(imc, 0x0008 /* GCS_COMPSTR */, IntPtr.Zero, 0) > 0; }
+            finally { ImmReleaseContext(hwnd, imc); }
+        }
+        catch { return false; }
+    }
+
+    private void InputBox_TextChanged(object sender, TextChangedEventArgs e) => UpdatePlaceholder();
+
+    private void UpdatePlaceholder()
+    {
+        bool empty = string.IsNullOrEmpty(InputBox.Text);
+        Placeholder.Visibility = empty && !InputBox.IsKeyboardFocusWithin ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void Stop_Click(object sender, RoutedEventArgs e)

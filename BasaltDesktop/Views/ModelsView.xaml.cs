@@ -4,6 +4,7 @@ using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using System.Windows.Input;
 using System.Windows.Threading;
 using BasaltDesktop.Controls;
 using BasaltDesktop.Models;
@@ -122,6 +123,9 @@ public partial class ModelsView : UserControl
     public ModelsView()
     {
         InitializeComponent();
+        SearchBox.GotKeyboardFocus += (_, _) => SearchHint.Visibility = Visibility.Collapsed;
+        SearchBox.LostKeyboardFocus += (_, _) => UpdateSearchHint();
+        TextCompositionManager.AddPreviewTextInputStartHandler(SearchBox, (_, _) => SearchHint.Visibility = Visibility.Collapsed);
         _timer.Tick += (_, _) =>
         {
             string bKey = BuildBaselineKey();
@@ -477,9 +481,14 @@ public partial class ModelsView : UserControl
     }
     private void SearchBox_TextChanged(object sender, TextChangedEventArgs e)
     {
-        SearchHint.Visibility = string.IsNullOrEmpty(SearchBox.Text) ? Visibility.Visible : Visibility.Collapsed;
+        UpdateSearchHint();
         if (!_inited) return;
         RefreshListBadges(selectFirst: true);
+    }
+
+    private void UpdateSearchHint()
+    {
+        SearchHint.Visibility = string.IsNullOrEmpty(SearchBox.Text) && !SearchBox.IsKeyboardFocusWithin ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private static bool Matches(CatalogModel m, ModelIntro? intro, string q)

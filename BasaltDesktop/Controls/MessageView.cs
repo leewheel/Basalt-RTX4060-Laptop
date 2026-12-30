@@ -172,6 +172,14 @@ public sealed class MessageView
         return outer;
     }
 
+    private static string friendlyFinish(string? fr) => fr switch
+    {
+        "length" => "，结束原因：达到最大输出长度上限（length），可增大最大输出 tokens",
+        "stop" => "，结束原因：模型直接结束（stop）",
+        null or "" => "，且未收到结束原因",
+        _ => $"，结束原因：{fr}",
+    };
+
     private Button MakeCopyButton(string text, string label, Func<string>? getText = null)
     {
         var btn = new Button
@@ -254,10 +262,26 @@ public sealed class MessageView
     public void RefreshFinal()
     {
         var content = Msg.Content ?? "";
-        if (_bodyHost != null && content.Length > 0 && content != _renderedContent)
+        if (_bodyHost != null)
         {
-            _renderedContent = content;
-            _bodyHost.Child = MarkdownView.Build(content);
+            if (content.Length > 0 && content != _renderedContent)
+            {
+                _renderedContent = content;
+                _bodyHost.Child = MarkdownView.Build(content);
+            }
+            else if (content.Length == 0 && _bodyHost.Child == null && string.IsNullOrEmpty(Msg.Error))
+            {
+                _bodyHost.Child = new TextBlock
+                {
+                    Text = !string.IsNullOrEmpty(Msg.Reasoning)
+                        ? "（模型只输出了思考内容，未给出正文；可展开上方「思考过程」查看，或在「参数」里调大最大输出 tokens 后重试。）"
+                        : (Msg.Stopped ? "（已停止，未输出正文）" : $"（未收到正文回复{friendlyFinish(Msg.Stats?.FinishReason)}）"),
+                    Foreground = Res("TextDimBrush"),
+                    FontSize = 12.5,
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 6, 0, 0),
+                };
+            }
         }
         if (_reasonWrap != null && _reasonText != null && _reasonToggle != null)
         {
