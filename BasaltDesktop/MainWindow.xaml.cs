@@ -29,6 +29,21 @@ public partial class MainWindow : Window
     {
         _initialNav = initialNav;
         InitializeComponent();
+        try
+        {
+            // 显式用 WPF BitmapFrame 赋窗口图标（任务栏 / 标题栏 / Alt+Tab），避免相对路径或单文件发布基址导致回退默认图标
+            var icoSri = Application.GetResourceStream(new Uri("pack://application:,,,/Assets/app.ico"));
+            if (icoSri != null)
+            {
+                using var decMs = new System.IO.MemoryStream();
+                icoSri.Stream.CopyTo(decMs);
+                decMs.Position = 0;
+                var dec = System.Windows.Media.Imaging.BitmapDecoder.Create(decMs, System.Windows.Media.Imaging.BitmapCreateOptions.PreservePixelFormat, System.Windows.Media.Imaging.BitmapCacheOption.OnLoad);
+                var best = dec.Frames.OrderBy(f => Math.Abs(f.PixelWidth - 48)).FirstOrDefault() ?? dec.Frames[0];
+                Icon = best;
+            }
+        }
+        catch { }
         SetupTray();
         ThemeManager.Changed += OnThemeChanged;
         App.Server.StateChanged += OnServerStateChanged;
@@ -323,7 +338,7 @@ public partial class MainWindow : Window
             try
             {
                 var sri = Application.GetResourceStream(new Uri("pack://application:,,,/Assets/app.ico"));
-                if (sri != null) _tray.Icon = new Drawing.Icon(sri.Stream);
+                if (sri != null) _tray.Icon = new Drawing.Icon(sri.Stream, new Drawing.Size(32, 32));
             }
             catch { _tray.Icon = Drawing.SystemIcons.Application; }
             _tray.MouseDoubleClick += (_, _) => ShowFromTray();

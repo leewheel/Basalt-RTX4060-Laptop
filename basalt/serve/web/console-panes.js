@@ -77,7 +77,7 @@ function slotSections(slot, series, reqs, size, pool) {
       run ? (num(started) ? [esc(BTI18N.t('slots.elapsed')), esc(dur((now - started) * 1000))] : null) : [esc(BTI18N.t('slots.duration')), last && num(last.duration_s) ? esc(BTI18N.t('ui.seconds', { n: last.duration_s.toFixed(1) })) : "-"]])
     + `</section>`;
   const context = `<section>${head(esc(BTI18N.t('slots.context')), `<b>${kc(C.used)}</b><span class="u"> / ${kc(C.n)} · ${pctOf(C.used, C.n)}%</span>`)}`
-    + `<div class="vis">${seg([["var(--cobalt)", C.cached / C.n], ["var(--fg-3)", (C.read + C.other) / C.n], ["var(--accent)", C.gen / C.n]])}</div>`
+    + `<div class="vis">${seg([["var(--fg-2)", C.cached / C.n], ["var(--fg-3)", (C.read + C.other) / C.n], ["var(--accent)", C.gen / C.n]])}</div>`
     + kvs([[esc(BTI18N.t('slots.cacheHit')), prefixHit(s) != null ? `${prefixHit(s)}%` : "-"],
       [esc(BTI18N.t('slots.cachedPrefix')), kc(Math.round(C.cached))], [esc(BTI18N.t('slots.promptRead')), kc(Math.round(C.read + C.other))],
       num(readMs) ? [esc(BTI18N.t('slots.readTime')), esc(BTI18N.t('ui.seconds', { n: (readMs / 1000).toFixed(2) }))] : null]) + `</section>`;
@@ -225,13 +225,13 @@ function ctxHistory(reqs) {
   let g = "";
   h.forEach((r, i) => {
     let y = H; const x = i * step + (step - bw) / 2;
-    [["p", "var(--cobalt)"], ["g", "var(--accent)"]].forEach(([k, col]) => {
+    [["p", "rgba(154, 164, 173, .5)"], ["g", "var(--accent)"]].forEach(([k, col]) => {
       const hh = r[k] / top * H; y -= hh;
-      g += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${hh.toFixed(1)}" rx="1.5" fill="${col}"/>`;
+      g += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${hh.toFixed(1)}" fill="${col}"/>`;
     });
   });
   return `<div class="cx-hist"><h3>${esc(BTI18N.t('requests.tokensPerRequest'))}<span>${esc(BTI18N.t('requests.lastN', { n: h.length }))}</span></h3>`
-    + `<div class="lg"><span style="--c:var(--cobalt)">${esc(BTI18N.t('requests.legendPromptRead'))}</span><span style="--c:var(--accent)">${esc(BTI18N.t('requests.legendGenerated'))}</span></div><div class="cx-chart">`
+    + `<div class="lg"><span style="--c:rgba(154,164,173,.6)">${esc(BTI18N.t('requests.legendPromptRead'))}</span><span style="--c:var(--accent)">${esc(BTI18N.t('requests.legendGenerated'))}</span></div><div class="cx-chart">`
     + `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="${esc(BTI18N.t('requests.tokensPerRequest'))}">`
     + `<line x1="0" x2="${W}" y1="${H}" y2="${H}" stroke="var(--line)"/><line x1="0" x2="${W}" y1="${H / 2}" y2="${H / 2}" stroke="var(--line-soft)" stroke-dasharray="2 4"/>${g}</svg>`
     + `<span class="tk" style="top:0">${kc(top)}</span><span class="tk" style="top:50%">${kc(top / 2)}</span><span class="tk" style="top:100%">0</span>`
@@ -297,45 +297,6 @@ function cacheList(conv, live) {
   if (restored) rows += kv(esc(BTI18N.t('requests.lastRestore')), num(conv.restored_ms) ? esc(BTI18N.t('requests.restoredTimed', { tokens: fmt(conv.restored), ms: Math.round(conv.restored_ms) })) : esc(BTI18N.t('requests.restoredPlain', { tokens: fmt(conv.restored) })));
   return `<h3>${esc(BTI18N.t('requests.conversationCache'))}</h3><dl class="kv">${rows}</dl>`;
 }
-// adaptive prompt routing breakdown: active cutoff, calibration ring progress, best timings, and window-vs-batch split
-function shortReadList(sr, live) {
-  const up = !["unloaded", "asleep", "loading"].includes(live.state) && sr && typeof sr === "object";
-  if (!up || !sr.mode) return "";
-  const modeKey = sr.mode === "auto" ? 'shortRead.modeAuto' : sr.mode === "fixed" ? 'shortRead.modeFixed' : 'shortRead.modeOff';
-  const modeLabel = BTI18N.t(modeKey);
-  const moved = sr.mode === "auto" && num(sr.initial) && num(sr.limit) && sr.limit !== sr.initial;
-  const moves = num(sr.moves) ? sr.moves : 0;
-  const cutoffVal = sr.mode === "off"
-    ? esc(BTI18N.t('shortRead.modeOff'))
-    : moved
-      ? esc(BTI18N.t('shortRead.cutoffMoved', { initial: fmt(sr.initial), limit: fmt(sr.limit), moves: fmt(moves) }))
-      : sr.mode === "auto"
-        ? esc(BTI18N.t('shortRead.cutoffAuto', { limit: fmt(sr.limit), moves: fmt(moves) }))
-        : esc(BTI18N.t('shortRead.cutoffFixed', { limit: fmt(sr.limit) }));
-  let rows = kv(esc(BTI18N.t('shortRead.cutoff')), cutoffVal, sr.mode === "off" ? "off" : moved ? "sr-moved" : "");
-  if (sr.mode === "auto") {
-    rows += kv(esc(BTI18N.t('shortRead.calibration')),
-      esc(BTI18N.t('shortRead.calibrationLine', { win: num(sr.win_n) ? sr.win_n : 0, batch: num(sr.batch_n) ? sr.batch_n : 0 })));
-  }
-  if (num(sr.win_best_ms) || num(sr.batch_best_ms)) {
-    const wBest = num(sr.win_best_ms) ? fmt(sr.win_best_ms, 1) : "-";
-    const bBest = num(sr.batch_best_ms) ? fmt(sr.batch_best_ms, 0) : "-";
-    rows += kv(esc(BTI18N.t('shortRead.bestTiming')), esc(BTI18N.t('shortRead.bestTimingLine', { win: wBest, batch: bBest })));
-  }
-  const fmtPath = (reads, toks, ms) => {
-    if (!num(reads) || reads <= 0) return esc(BTI18N.t('shortRead.pathEmpty'));
-    const rate = num(ms) && ms > 0 ? fmt(toks / (ms / 1000)) : "-";
-    return esc(BTI18N.t('shortRead.pathLine', { reads: fmt(reads), tokens: big(toks || 0), rate }));
-  };
-  const wR = num(sr.win_reads) ? sr.win_reads : 0, bR = num(sr.batch_reads) ? sr.batch_reads : 0;
-  const totR = wR + bR;
-  const splitBar = totR > 0
-    ? `<div class="sr-split" aria-hidden="true"><i style="width:${(wR / totR * 100).toFixed(1)}%;background:var(--accent)"></i><i style="width:${(bR / totR * 100).toFixed(1)}%;background:var(--cobalt)"></i></div>`
-    : "";
-  rows += kv(esc(BTI18N.t('shortRead.windowPath')), fmtPath(wR, sr.win_tok, sr.win_ms));
-  rows += kv(esc(BTI18N.t('shortRead.batchPath')), fmtPath(bR, sr.batch_tok, sr.batch_ms));
-  return `<div class="sr-panel"><h3>${esc(BTI18N.t('shortRead.title'))}<span class="sr-mode${sr.mode === "auto" ? " auto" : ""}">${esc(modeLabel)}</span></h3>${splitBar}<dl class="kv">${rows}</dl></div>`;
-}
 // the pane's skeleton is built once and the queue and the table below it are patched in place, so a running request
 // updates its own row instead of rebuilding the whole pane every poll. A DOM that does not parse innerHTML (the tests')
 // never finds the skeleton's holes and falls back to drawing the whole pane, as before.
@@ -396,5 +357,5 @@ function reqTable(host, live, reqs, multi) {
   // every row this tick did not pair goes, keyed or not, so a stray can never drain one tick at a time
   for (const tr of [...tb.children]) if (!paired.has(tr)) tr.remove();
 }
-return { link, bar, kv, drawSlots, ctxHistory, lastList, cacheList, shortReadList, drawReq };
+return { link, bar, kv, drawSlots, ctxHistory, lastList, cacheList, drawReq };
 })();

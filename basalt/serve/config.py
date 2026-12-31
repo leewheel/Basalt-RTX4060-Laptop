@@ -59,7 +59,7 @@ def engine_build_of(engine_bin: str) -> dict | None:
                              errors="replace", timeout=30)
     except (OSError, subprocess.SubprocessError):
         return None
-    said = re.fullmatch(r"(?:[A-Za-z0-9][A-Za-z0-9-]*-)?v(\S+)(?: \(([^()\s]+)\))?", run.stdout.strip()) if run.returncode == 0 else None
+    said = re.fullmatch(r"(?:Basalt-RTX40-)?v(\S+)(?: \(([^()\s]+)\))?", run.stdout.strip()) if run.returncode == 0 else None
     return {"version": said[1], "commit": said[2]} if said else None
 
 
@@ -94,8 +94,6 @@ def split_engine_extras(extras: list[str]) -> list[str]:
 
 # the engine flags that take one value or a comma-separated list (form "list"): a config list is joined with commas
 ENGINE_COMMA_LISTS = frozenset(k for k, e in ENGINE_FLAGS.items() if flag_table.facts(e).get("form") == "list")
-# the engine flags that take "auto" or a nonnegative integer (value "auto|N"): validated to match the config schema
-ENGINE_AUTO_NONNEG = frozenset(k for k, e in ENGINE_FLAGS.items() if flag_table.facts(e).get("value") == "auto|N")
 
 
 def engine_words(key: str, value) -> list[str]:
@@ -106,12 +104,6 @@ def engine_words(key: str, value) -> list[str]:
     """
     name = str(key).strip().lower().replace("_", "-").removeprefix("--")
     flag = "--" + name
-    if name in ENGINE_AUTO_NONNEG:
-        ok = value == "auto" or (isinstance(value, int) and not isinstance(value, bool) and value >= 0) or (
-            isinstance(value, str) and bool(re.fullmatch(r"[0-9]+", value)))
-        if not ok:
-            raise ValueError(f"engine.{key}: expected 'auto' or a nonnegative integer, not {value!r}")
-        return [flag, str(value)]
     if isinstance(value, bool):
         return [flag] if value else []
     if name in ENGINE_COMMA_LISTS and isinstance(value, list):
@@ -137,6 +129,7 @@ class ModelEntry:
     index: int = 0                              # its place in the file's "models"
     adapters: list[adapters.AdapterEntry] = field(default_factory=list)    # the entries that name it as their base
     adapter_files: list[str] = field(default_factory=list)                 # its own "adapter"
+    draft_vocab: tuple[str, str] | None = None                             # its effective setting name and file
 
 
 @dataclass
@@ -379,8 +372,11 @@ def load_config_file(path: str, ap: argparse.ArgumentParser, errors: list[str] |
         vision_exe = entry.get("vision-exe") or entry.get("vision_exe")
         if vision_exe is not None and not isinstance(vision_exe, str):
             refuse(ValueError(f'{where}.vision-exe: expected a string path'))
+        draft = entry_engine.get("draft-vocab", shared_engine.get("draft-vocab", []))
+        draft_where = where if "draft-vocab" in entry_engine else "engine"
+        draft_vocab = (draft_where + ".draft-vocab", draft[1]) if len(draft) == 2 else None
         models.append(ModelEntry(str(here / os.path.expanduser(entry["model"])), argv, s_words, own_words, vision_exe, i,
-                                 adapter_files=adapter_files))
+                                 adapter_files=adapter_files, draft_vocab=draft_vocab))
     for a in adapted:
         base = next(m for m in models if m.index == a.base)
         base.adapters.append(a)

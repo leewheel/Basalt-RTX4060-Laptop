@@ -223,8 +223,9 @@ const SALTY_MAX_ROUNDS = 6;
 const SALTY_LAST_ROUND = "Tool budget used up. Answer the question now from the tool results above, without calling any tools. If something is still unknown, say so.";
 // what the request offers: nothing with Salty off
 const chatTools = on => on ? SALTY_TOOLS : undefined;
-// the conversation as sent. Off: user and assistant text only, so no tool call or result is ever orphaned. On: the one system
+// the conversation as sent. Off: user and assistant turns only, so no tool call or result is ever orphaned. On: the one system
 // message, then every turn in OpenAI format; a call without all its results (a stopped round) is sent as plain text.
+// Replayed assistant turns carry their captured reasoning_content so models that keep thinking across turns receive it.
 function chatMessages(msgs, on) {
   const out = on ? [{ role: "system", content: SALTY_PROMPT }] : [];
   let allowedToolIds = null;
@@ -236,13 +237,14 @@ function chatMessages(msgs, on) {
     } else if (m.role === "assistant") {
       const calls = Array.isArray(m.tool_calls) ? m.tool_calls : [];
       const got = new Set(); for (let j = i + 1; j < msgs.length && msgs[j].role === "tool"; j++) got.add(msgs[j].tool_call_id);
+      const rc = typeof m.reasoning === "string" && m.reasoning ? { reasoning_content: m.reasoning } : {};
       if (on && calls.length && calls.every(c => got.has(c.id))) {
-        out.push({ role: "assistant", content: m.content || "", tool_calls: calls.map(c => ({ id: c.id, type: "function", function: { name: c.function.name, arguments: c.function.arguments } })) });
+        out.push({ role: "assistant", content: m.content || "", ...rc, tool_calls: calls.map(c => ({ id: c.id, type: "function", function: { name: c.function.name, arguments: c.function.arguments } })) });
         allowedToolIds = new Set(calls.map(c => c.id));
       } else {
         allowedToolIds = null;
         if (calls.length && !m.content) continue;
-        out.push({ role: "assistant", content: m.content || "" });
+        out.push({ role: "assistant", content: m.content || "", ...rc });
       }
     } else if (m.role === "tool") {
       if (on && allowedToolIds && allowedToolIds.has(m.tool_call_id)) {
@@ -365,7 +367,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   S.ctx = S.ctx === true;
   S.open = false;                                 // a load or refresh never opens the drawer
   const save = () => put(KEY, JSON.stringify(S));
-  let root, log, ta, inspector, ctl = null, streaming = false, streamingSalty = false;
+  let root, log, ta, ctl = null, streaming = false, streamingSalty = false;
   let sending = "";       // the model a reply under way goes to: every round of it names this one, whatever loads meanwhile
   let picking = false;    // the header's model menu is open
   // with several loaded, the models the chat can talk to: every loaded one, asleep included (a request wakes it), none parked in RAM
@@ -680,7 +682,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   function usage() {
     const el = root && root.querySelector(".cu"); if (!el) return;
     const max = chatSnapshotInput(BTBar.snapshot(), null, "").ctx;
-    let used = S.msgs.reduce((a, m) => a + chatTokens(m.content) + (m.tool_calls || []).reduce((n, c) => n + chatTokens(c.function.arguments), 0), 0) + chatTokens(S.draft || "");
+    let used = S.msgs.reduce((a, m) => a + chatTokens(m.content) + chatTokens(m.reasoning) + (m.tool_calls || []).reduce((n, c) => n + chatTokens(c.function.arguments), 0), 0) + chatTokens(S.draft || "");
     if (on()) used += saltyTokens;
     el.textContent = max ? `~${kfmt(used)} / ${kfmt(max)}` : used ? `~${kfmt(used)}` : "";
   }
@@ -735,7 +737,6 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       chat_template_kwargs: { enable_thinking: !!S.think } };
     if (tools) body.tools = tools;
     if (!S.think) body.reasoning_effort = "none";
-    const capture = inspector?.begin(body);
     const t0 = performance.now(), acc = [];
     let first = 0, chunks = 0, usage = null, timings = null, end = 0, finish = null;
     try {
@@ -752,7 +753,6 @@ const BTChat = typeof document === "undefined" ? null : (function () {
         if (d.usage) usage = d.usage;
         if (d.timings) timings = d.timings;
         const ch = d.choices && d.choices[0];
-        if (ch?.logprobs) capture?.(ch.logprobs);
         if (ch && ch.finish_reason) finish = ch.finish_reason;
         const dl = ch && ch.delta;
         if (!dl) return;
@@ -771,7 +771,6 @@ const BTChat = typeof document === "undefined" ? null : (function () {
         feed(dec.decode(value, { stream: true }));
       }
     } finally {
-      capture?.(null);
       const n = usage && usage.completion_tokens != null ? usage.completion_tokens : chunks;
       const s = {};
       if (usage && Number.isInteger(usage.prompt_tokens) && usage.prompt_tokens >= 0) s.prompt = usage.prompt_tokens;
@@ -810,20 +809,15 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     if (typeof BTBar !== "undefined") BTBar.refresh();
     if (S.open) { probeDocs(); chrome(); draw(); setTimeout(() => ta.focus(), 0); } else buddy();
   }
-  function newChat() { ctl?.abort(); inspector?.reset(); ended = false; S.msgs = []; S.draft = ""; ta.value = ""; resize(); save(); chrome(); draw(); ta.focus(); }
+  function newChat() { ctl?.abort(); ended = false; S.msgs = []; S.draft = ""; ta.value = ""; resize(); save(); chrome(); draw(); ta.focus(); }
 
   function build() {
     root = document.createElement("aside");
     root.id = "chat"; root.inert = true; root.setAttribute("data-i18n-aria-label", "chat.title");
     root.innerHTML = `<div class="chd"><span class="mw"><span class="mdl"></span><span class="pk" hidden></span><span class="cx" hidden></span></span><span class="grow"></span>`
-      + `<button type="button" class="tg" data-inspect aria-controls="inspect" aria-expanded="false" data-i18n="inspect.title"></button>`
       + `<button type="button" class="x nw" data-new data-i18n-aria-label="chat.newChat" data-i18n-title="chat.newChat"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg></button>`
       + `<button type="button" class="x" data-close data-i18n-aria-label="chat.close" data-i18n-title="chat.close"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>`
-      + `</div><section id="inspect" hidden aria-labelledby="inspect-title">
-          <header><strong id="inspect-title" data-i18n="inspect.title"></strong><span class="source"></span></header>
-          <p class="empty"></p>
-          <div class="measure" hidden></div>
-        </section><div class="clog" role="log" aria-live="off"></div>`
+      + `</div><div class="clog" role="log" aria-live="off"></div>`
       + `<button type="button" class="bub" data-buddy></button>`
       + `<div class="cin"><div class="cbox"><textarea rows="1" data-i18n-aria-label="chat.message" data-i18n-placeholder="chat.placeholder"></textarea></div><button type="button" class="btn sm" data-send></button></div><div class="copt"><button type="button" class="tg" data-think aria-pressed="true"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5a3 3 0 1 0-6 .1 4 4 0 0 0-2.5 5.8 4 4 0 0 0 .5 6.6A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 6 .1 4 4 0 0 1 2.5 5.8 4 4 0 0 1-.5 6.6A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/></svg><span data-i18n="chat.thinking"></span></button><button type="button" class="tg" data-ctx aria-pressed="false"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M19.48 9.21L22.11 10.72L22.11 13.76L19.48 15.27L16.85 13.76L16.85 10.72Z M15.74 15.69L18.37 17.20L18.37 20.24L15.74 21.75L13.12 20.24L13.12 17.20Z M8.26 15.69L10.88 17.20L10.88 20.24L8.26 21.75L5.63 20.24L5.63 17.20Z M4.52 9.21L7.15 10.72L7.15 13.76L4.52 15.27L1.89 13.76L1.89 10.72Z M8.26 2.73L10.88 4.24L10.88 7.28L8.26 8.79L5.63 7.28L5.63 4.24Z M15.74 2.73L18.37 4.24L18.37 7.28L15.74 8.79L13.12 7.28L13.12 4.24Z" stroke-linejoin="round"/><path d="M12.00 9.21L14.62 10.72L14.62 13.76L12.00 15.27L9.38 13.76L9.38 10.72Z" fill="currentColor" stroke-linejoin="round"/></svg><span>Salty</span></button><span class="grow"></span><span class="cu" data-i18n-title="chat.ctxUse"></span></div>`;
     document.body.append(root);
@@ -842,7 +836,6 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       if (b.hasAttribute("data-pick")) { if (!streaming) pickMenu(!picking); return; }
       if (b.dataset.pm != null) { if (!streaming) { S.pick = b.dataset.pm; save(); } pickMenu(false); return; }
       if (b.hasAttribute("data-send")) send();
-      else if (b.hasAttribute("data-inspect")) { inspector ??= chatInspector(root); inspector.toggle(); }
       else if (b.hasAttribute("data-buddy")) nextTip();
       else if (b.hasAttribute("data-close")) setOpen(false);
       else if (b.hasAttribute("data-new")) newChat();
@@ -867,8 +860,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       }
       if (e.key !== "Escape" || !S.open) return;
       if (picking) { pickMenu(false); return; }          // Escape shuts the menu first, then the drawer
-      if (inspector && !root.querySelector("#inspect").hidden) inspector.toggle();
-      else setOpen(false);
+      setOpen(false);
     });
     // a click anywhere but the menu shuts it (the path was taken at dispatch: the button the click redrew still counts as inside)
     document.addEventListener("click", e => { if (picking && !e.composedPath().includes(root.querySelector(".pk"))) { picking = false; header(); } });

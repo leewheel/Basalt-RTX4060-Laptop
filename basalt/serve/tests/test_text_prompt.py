@@ -89,7 +89,7 @@ class TextPrompt(unittest.TestCase):
         plain, cuts = [(2, end)], [end]
         body, tail = f"é\ud800{literal}🚀", "\udfff!"
         prompt = PromptText(tok, body + tail, plain, tail, cuts=cuts)
-        expected_body, expected_tail = f"é\ufffd{literal}🚀", "\ufffd!"
+        expected_body, expected_tail = f"é�{literal}🚀", "�!"
         with tempfile.TemporaryDirectory() as d:
             engine, seen = self.engine(d)
             ids = [t for t in engine.generate(prompt, 8, {}, threading.Event()) if t is not None]

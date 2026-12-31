@@ -65,10 +65,21 @@ public partial class ModelsView : UserControl
 
     private List<CatalogModel> _all = new();
     private bool _fromOnlineCache;
-    private bool _recentMode;
-    private bool _recentLoading;
-    private CancellationTokenSource? _recentCts;
-    private int _recentRunId;
+    private string _listMode = "all";
+    private static bool IsRankedMode(string m) => m is "latest" or "downloads" or "likes";
+    private readonly Dictionary<string, List<RecentModelRecord>> _modeItems = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, DateTimeOffset> _modeFetchedAt = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _loadingModes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, CancellationTokenSource> _modeCts = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, int> _modeRunIds = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _modeErrors = new(StringComparer.OrdinalIgnoreCase);
+    private List<HfPoolRecord> _hfPool = new();
+    private readonly Dictionary<string, List<RecentModelRecord>> _familyResults = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _familyLoading = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _familyStatus = new(StringComparer.OrdinalIgnoreCase);
+    private string _selectedFamily = "";
+    private string _familySig = "";
+    private bool _suppressFamily;
     private bool _catalogLoading;
     private List<RecentModelRecord> _recentModels = new();
     private DateTimeOffset _recentFetchedAt = DateTimeOffset.MinValue;
@@ -185,15 +196,28 @@ public partial class ModelsView : UserControl
         var (models, fromCache) = ModelCatalog.Load();
         _all = models;
         _fromOnlineCache = fromCache;
-        var (cachedRecent, cachedAt) = RecentModelService.LoadCache();
-        _recentFetchedAt = cachedAt;
-        _recentModels = FilterRecent48h(cachedRecent);
-        RecentModelService.Register(_recentModels, _all);
+        foreach (var rk in new[] { "latest", "downloads", "likes" })
+        {
+            var (cachedRanked, rankedAt) = RecentModelService.LoadCache(rk);
+            if (cachedRanked.Count > 0)
+            {
+                _modeItems[rk] = cachedRanked;
+                _modeFetchedAt[rk] = rankedAt;
+                RecentModelService.Register(cachedRanked, _all);
+            }
+        }
+        if (_modeItems.TryGetValue("latest", out var latestCached))
+        {
+            _recentModels = latestCached;
+            _recentFetchedAt = _modeFetchedAt.GetValueOrDefault("latest", DateTimeOffset.MinValue);
+        }
+        try { _hfPool = RecentModelService.LoadPoolCache(); } catch { _hfPool = new(); }
         UpdateCatalogTooltip();
         UpdateRefreshBtn();
         _timer.Start();
         RefreshDirInfo();
         RefreshListBadges(selectFirst: true);
+        _ = RefreshFamilyPoolAsync(manual: false);
         _ = PrefetchSizesAsync();
     }
 
@@ -220,7 +244,7 @@ public partial class ModelsView : UserControl
         RefreshCatalogBtn.ToolTip = _fromOnlineCache
             ? "当前使用在线刷新过的模型目录缓存（data\\models-online.json）。点击重新从官方仓库拉取。"
             : "当前使用引擎自带的本地目录（basalt\\docs\\models\\models.json）。点击从官方仓库在线刷新。";
-        CatalogTitle.Text = $"模型目录（{_all.Count}）";
+        if (_listMode == "all") CatalogTitle.Text = $"全部模型（{_all.Count + LocalOnlyModels().Count}）";
     }
 
     private void ScanLocalFiles()
@@ -320,7 +344,7 @@ public partial class ModelsView : UserControl
         if (l.Active) { badge = "★ 当前配置在用"; fg = Brush("#FFC48A"); bg = Brush("#2A1C10"); }
         else if (l.ConfigAlias.Length > 0) { badge = $"✓ 已安装 · 配置 {l.ConfigAlias} 引用"; fg = Brush("#3FB950"); bg = Brush("#12261A"); }
         else { badge = "✓ 本机已安装"; fg = Brush("#3FB950"); bg = Brush("#12261A"); }
-        string typeTxt = l.Base == null ? "目录未收录" : (l.Base.Type.ToLowerInvariant() == "dense" ? "稠密" : "MoE") + " · 目录未收录";
+        string typeTxt = l.Base == null ? "社区/未收录权重" : (l.Base.Type.ToLowerInvariant() == "dense" ? "稠密" : "MoE") + " · 同系参考已匹配";
         return new ModelItem
         {
             Model = cm,
@@ -405,132 +429,380 @@ public partial class ModelsView : UserControl
         return list.Where(r => r.UpdatedAt >= cutoff).OrderByDescending(r => r.UpdatedAt).ToList();
     }
 
-    private void ModeAll_Checked(object sender, RoutedEventArgs e)
+    private void ModeComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (!_inited) return;
-        _recentMode = false;
-        RecentScopeText.Visibility = Visibility.Collapsed;
+        if (!_inited || ModeComboBox.SelectedItem is not ComboBoxItem cbi) return;
+        string mode = (cbi.Tag as string) ?? "all";
+        if (string.IsNullOrEmpty(mode)) mode = "all";
+        _listMode = mode;
+        RecentScopeText.Visibility = mode == "all" ? Visibility.Collapsed : Visibility.Visible;
+        if (mode == "installed") ScanLocalFiles();
         UpdateRefreshBtn();
+        UpdateScopeTextForMode(mode);
         RefreshListBadges(selectFirst: true);
+        if (IsRankedMode(mode) && !_loadingModes.Contains(mode) &&
+            (!_modeItems.TryGetValue(mode, out var cached) || cached.Count == 0 ||
+             !_modeFetchedAt.TryGetValue(mode, out var fa) || fa == DateTimeOffset.MinValue ||
+             (DateTimeOffset.UtcNow - fa).TotalMinutes > 20))
+            _ = RefreshRankedAsync(mode, false);
     }
 
-    private void ModeRecent_Checked(object sender, RoutedEventArgs e)
+    private void FamilyComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (!_inited) return;
-        _recentMode = true;
-        UpdateRefreshBtn();
+        if (_suppressFamily || !_inited) return;
+        if (FamilyComboBox.SelectedItem is ComboBoxItem cbi)
+        {
+            string tag = cbi.Tag as string ?? "";
+            if (!string.Equals(tag, _selectedFamily, StringComparison.Ordinal))
+            {
+                _selectedFamily = tag;
+                // 在“全部”模式下选具体家族时切到“按下载量”，避免只显示官方目录里那两三个模型而漏掉 HF 上该家族的大量模型
+                if (_selectedFamily.Length > 0 && _listMode == "all")
+                {
+                    foreach (var item in ModeComboBox.Items)
+                    {
+                        if (item is ComboBoxItem mcbi && (mcbi.Tag as string) == "downloads")
+                        {
+                            ModeComboBox.SelectedItem = mcbi;
+                            break;
+                        }
+                    }
+                }
+                RefreshListBadges(selectFirst: true);
+                if (_selectedFamily.Length > 0) _ = RefreshFamilyModelsAsync(_selectedFamily, restart: false);
+            }
+        }
+    }
+
+    private async Task RefreshFamilyPoolAsync(bool manual)
+    {
+        if (_poolBusy) return;
+        _poolBusy = true;
+        try
+        {
+            var progress = new Progress<string>(msg =>
+            {
+                if (_selectedFamily.Length == 0 && _listMode != "all" && _listMode != "installed")
+                    RecentScopeText.Text = msg;
+            });
+            var (items, err) = await RecentModelService.FetchFamilyPoolAsync(_downloader, progress, _familyPoolCts.Token).ConfigureAwait(true);
+            if (items.Count > 0) _hfPool = items;
+            RefreshListBadges();
+        }
+        catch { }
+        finally { _poolBusy = false; }
+    }
+    private bool _poolBusy;
+    private readonly CancellationTokenSource _familyPoolCts = new();
+
+    private async Task RefreshFamilyModelsAsync(string familyKey, bool restart)
+    {
+        if (string.IsNullOrEmpty(familyKey)) return;
+        if (_familyLoading.Contains(familyKey) && !restart) return;
+        var cts = new CancellationTokenSource();
+        cts.CancelAfter(TimeSpan.FromSeconds(90));
+        _familyLoading.Add(familyKey);
+        _familyStatus[familyKey] = "";
+        UpdateFamilyScopeStatus(familyKey);
+        if (_selectedFamily == familyKey) RefreshListBadges();
+        try
+        {
+            var result = await RecentModelService.FetchFamilyModelsAsync(_downloader, _all, familyKey, _hfPool, cts.Token).ConfigureAwait(true);
+            _familyResults[familyKey] = result.Items;
+            if (result.Error != null && result.Items.Count == 0) _familyStatus[familyKey] = result.Error;
+            else _familyStatus[familyKey] = "";
+            if (_selectedFamily == familyKey)
+            {
+                RefreshListBadges(selectFirst: true);
+                UpdateFamilyScopeStatus(familyKey);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            if (_selectedFamily == familyKey) UpdateFamilyScopeStatus(familyKey, timedOut: true);
+        }
+        catch (Exception ex)
+        {
+            _familyStatus[familyKey] = ex.Message;
+            if (_selectedFamily == familyKey) UpdateFamilyScopeStatus(familyKey);
+        }
+        finally
+        {
+            _familyLoading.Remove(familyKey);
+            if (_selectedFamily == familyKey) RefreshListBadges();
+        }
+    }
+
+    private void UpdateFamilyScopeStatus(string fam, bool timedOut = false)
+    {
+        if (RecentScopeText == null || _selectedFamily != fam) return;
+        if (_familyLoading.Contains(fam))
+            RecentScopeText.Text = $"模型家族「{fam}」：正在从 Hugging Face 汇总该家族全部 Basalt 模型并核验 .basalt 权重文件…";
+        else if (timedOut)
+            RecentScopeText.Text = $"模型家族「{fam}」：在线核验超时，当前显示已确认的结果。可切一下家族或点右上角刷新重试。";
+    }
+
+    private void SyncFamilyCombo()
+    {
+        if (FamilyComboBox == null) return;
+        var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        // 以 HF 实时仓库池为主统计每个家族的真实仓库数
+        foreach (var r in _hfPool)
+        {
+            string k = RecentModelService.FamilyKeyOf(r.Repo, r.Tags);
+            counts[k] = counts.GetValueOrDefault(k) + 1;
+        }
+        // 官方目录中即使没进 HF 池的模型，也保证其家族出现在列表里（计数至少 +1）
+        foreach (var m in _all)
+        {
+            string k = RecentModelService.FamilyKeyOf(m.Id, null);
+            if (!counts.ContainsKey(k)) counts[k] = 1;
+        }
+
+        var ordered = counts.Keys
+            .GroupBy(k => k, StringComparer.OrdinalIgnoreCase)
+            .Select(g => g.First())
+            .OrderBy(k => k == "其他") // “其他”固定垫底
+            .ThenByDescending(k => counts[k])
+            .ThenBy(k => k, StringComparer.Ordinal)
+            .ToList();
+
+        string sig = string.Join("|", ordered.Select(k => k + ":" + counts[k])) + "#" + _selectedFamily;
+        if (sig != _familySig && !FamilyComboBox.IsDropDownOpen)
+        {
+            _suppressFamily = true;
+            try
+            {
+                string prev = _selectedFamily;
+                FamilyComboBox.Items.Clear();
+                FamilyComboBox.Items.Add(new ComboBoxItem { Content = $"全部家族（{(_hfPool.Count > 0 ? _hfPool.Count : _all.Count)} 个 HF 仓库）", Tag = "" });
+                foreach (var k in ordered)
+                    FamilyComboBox.Items.Add(new ComboBoxItem { Content = $"{k}（{counts[k]}）", Tag = k });
+
+                _selectedFamily = prev.Length == 0 || ordered.Contains(prev) ? prev : "";
+                for (int i = 0; i < FamilyComboBox.Items.Count; i++)
+                {
+                    if (FamilyComboBox.Items[i] is ComboBoxItem it && string.Equals(it.Tag as string ?? "", _selectedFamily, StringComparison.Ordinal))
+                    {
+                        FamilyComboBox.SelectedIndex = i;
+                        break;
+                    }
+                }
+                if (FamilyComboBox.SelectedIndex < 0) FamilyComboBox.SelectedIndex = 0;
+                _familySig = sig;
+            }
+            finally { _suppressFamily = false; }
+        }
+
+        if (_selectedFamily.Length > 0 && !ordered.Contains(_selectedFamily))
+        {
+            _suppressFamily = true;
+            try { _selectedFamily = ""; FamilyComboBox.SelectedIndex = 0; } finally { _suppressFamily = false; }
+        }
+    }
+
+    private static string ModeLabel(string mode) => mode switch
+    {
+        "installed" => "已安装",
+        "downloads" => "按下载量",
+        "likes" => "按星标",
+        "latest" => "按最新",
+        _ => "全部",
+    };
+
+    private static string FmtMetric(long n) => n >= 10000 ? $"{n / 10000.0:F1}万" : n.ToString("N0");
+
+    private void UpdateScopeTextForMode(string mode)
+    {
+        if (mode == "all")
+        {
+            RecentScopeText.Visibility = Visibility.Collapsed;
+            return;
+        }
         RecentScopeText.Visibility = Visibility.Visible;
-        if (!_recentLoading && RecentScopeText.Text.StartsWith("正在"))
-            RecentScopeText.Text = "Hugging Face 近 48 小时更新、含真实 .basalt 文件的仓库（点右上角「⟳ 刷新近期」在线更新）";
-        RefreshListBadges(selectFirst: true);
-        if (!_recentLoading && (_recentModels.Count == 0 || (DateTimeOffset.UtcNow - _recentFetchedAt).TotalMinutes > 20))
-            _ = RefreshRecentAsync(false);
+        if (mode == "installed")
+        {
+            RecentScopeText.Text = $"本机 models 目录下已下载完成的 .basalt 权重（不含下载中临时文件），共 {_localModels.Count} 个，当前配置在用优先置顶";
+            return;
+        }
+        if (_loadingModes.Contains(mode)) return; // 由刷新进度回调更新
+        _modeItems.TryGetValue(mode, out var list);
+        var at = _modeFetchedAt.GetValueOrDefault(mode, DateTimeOffset.MinValue);
+        int count = list?.Count ?? 0;
+        string basis = mode switch
+        {
+            "downloads" => "按仓库累计下载量从高到低",
+            "likes" => "按 Hugging Face 星标（Likes）从高到低",
+            _ => "按仓库最近更新时间从新到旧（不限 48 小时，含经典模型）",
+        };
+        string timeTxt = at == DateTimeOffset.MinValue ? "尚未在线拉取" : at.ToLocalTime().ToString("MM-dd HH:mm") + " 更新";
+        RecentScopeText.Text = $"{basis} · 已核验 .basalt 文件的真实仓库 {count} 个（{timeTxt}，右上角按钮在线刷新）";
     }
 
     private void UpdateRefreshBtn()
     {
         if (RefreshCatalogBtn == null) return;
-        RefreshCatalogBtn.IsEnabled = true; // 始终可点：刷新中点击 = 取消当前并立即重刷
-        if (_recentMode)
-            RefreshCatalogBtn.Content = _recentLoading ? "⟳ 正在刷新…" : "⟳ 刷新近期";
-        else
-            RefreshCatalogBtn.Content = _catalogLoading ? "⟳ 正在刷新…" : "⟳ 刷新目录";
-        RefreshCatalogBtn.ToolTip = (_recentMode ? _recentLoading : _catalogLoading)
-            ? "正在在线刷新…点击可取消当前请求并立即重新刷新"
-            : "立即从 Hugging Face 在线刷新列表（显示实时进度）";
+        RefreshCatalogBtn.IsEnabled = true;
+        bool busyHere = _listMode == "installed" ? false : (_listMode == "all" ? _catalogLoading : _loadingModes.Contains(_listMode));
+        RefreshCatalogBtn.Content = busyHere ? "⟳ 正在刷新…" : _listMode switch
+        {
+            "installed" => "⟳ 刷新已安装",
+            "downloads" or "likes" => "⟳ 刷新榜单",
+            "latest" => "⟳ 刷新最新",
+            _ => "⟳ 刷新目录",
+        };
+        RefreshCatalogBtn.ToolTip = _listMode switch
+        {
+            "installed" => "重新扫描本机 models 目录下已下载完成的 .basalt 文件（不访问网络）",
+            "all" => "立即从官方仓库在线刷新模型目录（显示实时进度）",
+            _ => "立即从 Hugging Face 按「" + ModeLabel(_listMode) + "」在线拉取并核验 .basalt 权重（最长 75 秒）",
+        };
     }
 
     public void TriggerManualRefresh()
     {
         if (!_inited) Init();
-        if (_recentMode) _ = RefreshRecentAsync(true, restart: true);
+        _ = RefreshFamilyPoolAsync(manual: true);
+        if (_selectedFamily.Length > 0) _ = RefreshFamilyModelsAsync(_selectedFamily, restart: true);
+        if (IsRankedMode(_listMode)) _ = RefreshRankedAsync(_listMode, true, restart: true);
+        else if (_listMode == "installed")
+        {
+            ScanLocalFiles();
+            UpdateScopeTextForMode("installed");
+            RefreshListBadges(selectFirst: true);
+        }
         else _ = RefreshCatalogOnlineSafeAsync(restart: true);
     }
 
     private async void RefreshRecent_Click()
     {
-        await RefreshRecentAsync(true, restart: true);
+        await RefreshRankedAsync("latest", true, restart: true);
     }
 
-    private async Task RefreshRecentAsync(bool force, bool restart = false)
+    private async Task RefreshRankedAsync(string mode, bool force, bool restart = false)
     {
-        if (_recentLoading && !restart) return;
-        var runId = ++_recentRunId;
-        try { _recentCts?.Cancel(); } catch { }
-        var cts = new CancellationTokenSource();
-        _recentCts = cts;
-        using var overallCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
-        overallCts.CancelAfter(TimeSpan.FromSeconds(75)); // 全局最长 75 秒硬超时，绝不无限卡「正在查询」
+        if (!IsRankedMode(mode)) return;
+        bool busy = _loadingModes.Contains(mode);
+        if (busy && !restart) return;
 
-        _recentLoading = true;
-        _recentError = "";
+        if (_modeCts.TryGetValue(mode, out var oldCts))
+        {
+            try { oldCts.Cancel(); } catch { }
+            try { oldCts.Dispose(); } catch { }
+        }
+        var cts = new CancellationTokenSource();
+        _modeCts[mode] = cts;
+        int runId = _modeRunIds.GetValueOrDefault(mode) + 1;
+        _modeRunIds[mode] = runId;
+
+        using var overallCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+        overallCts.CancelAfter(TimeSpan.FromSeconds(90));
+
+        _loadingModes.Add(mode);
+        _modeErrors[mode] = "";
         UpdateRefreshBtn();
-        RecentScopeText.Visibility = Visibility.Visible;
-        RecentScopeText.Text = "正在连接 Hugging Face，查询近 48 小时更新候选…";
-        RefreshListBadges(selectFirst: _selected == null);
+        if (_listMode == mode)
+        {
+            RecentScopeText.Visibility = Visibility.Visible;
+            RecentScopeText.Text = $"正在连接 Hugging Face，按「{ModeLabel(mode)}」查询候选仓库…";
+            RefreshListBadges(selectFirst: _selected == null);
+        }
 
         var progress = new Progress<string>(msg =>
         {
-            if (runId == _recentRunId && _recentMode) RecentScopeText.Text = msg;
+            if (_modeRunIds.GetValueOrDefault(mode) == runId && _listMode == mode) RecentScopeText.Text = msg;
         });
 
         try
         {
-            var result = await RecentModelService.FetchAsync(_downloader, _all, progress, overallCts.Token).ConfigureAwait(true);
-            if (runId != _recentRunId) return;
-            if (result.Items.Count > 0 || string.IsNullOrEmpty(result.Error))
+            var result = await RecentModelService.FetchRankedAsync(_downloader, _all, mode, progress, overallCts.Token).ConfigureAwait(true);
+            if (_modeRunIds.GetValueOrDefault(mode) != runId) return;
+            if (result.Items.Count > 0)
             {
-                _recentModels = FilterRecent48h(result.Items);
-                _recentFetchedAt = result.FetchedAt;
-                RecentModelService.Register(_recentModels, _all);
-                RecentScopeText.Text = $"近 48 小时（滚动 2 天）· 已核验 {result.InspectedCount}/{result.CandidateCount} 个候选仓库，找到 {_recentModels.Count} 个含 .basalt 权重的仓库 · 上次检查 {DateTime.Now:HH:mm:ss}";
+                _modeItems[mode] = result.Items;
+                _modeFetchedAt[mode] = result.FetchedAt;
+                RecentModelService.Register(result.Items, _all);
             }
-            else
+            string errMsg = result.Error ?? "";
+            _modeErrors[mode] = errMsg;
+
+            if (_listMode == mode)
             {
-                _recentError = result.Error ?? "在线获取失败";
-                _recentModels = FilterRecent48h(_recentModels);
-                RecentScopeText.Text = $"在线刷新未完成（{_recentError}）；当前显示缓存（{_recentFetchedAt.ToLocalTime():MM-dd HH:mm}），共 {_recentModels.Count} 个。可点「⟳ 刷新近期」重试。";
+                if (string.IsNullOrEmpty(errMsg))
+                {
+                    string basis = mode switch
+                    {
+                        "downloads" => "按下载量降序",
+                        "likes" => "按星标（Likes）降序",
+                        _ => "按最近更新降序（不限 48 小时）",
+                    };
+                    var listNow = _modeItems.TryGetValue(mode, out var l0) ? l0 : new List<RecentModelRecord>();
+                    long topDl = listNow.Count > 0 ? listNow.Max(x => x.Downloads) : 0;
+                    long topLk = listNow.Count > 0 ? listNow.Max(x => x.Likes) : 0;
+                    RecentScopeText.Text = $"{basis} · 共 {listNow.Count} 个已核验 .basalt 仓库（最高下载 {FmtMetric(topDl)} · 最高星标 {topLk}）· 更新于 {DateTime.Now:HH:mm:ss}";
+                }
+                else
+                {
+                    int cnt = _modeItems.TryGetValue(mode, out var lc) ? lc.Count : 0;
+                    RecentScopeText.Text = $"在线刷新提示：{errMsg} · 当前显示 {cnt} 个模型。点右上角「⟳ 刷新榜单」可重试。";
+                }
+                RefreshListBadges(selectFirst: true);
             }
-            if (_recentMode) RefreshListBadges(selectFirst: true);
         }
         catch (OperationCanceledException)
         {
-            if (runId != _recentRunId) return; // 被用户的新一次刷新取代，静默退出
-            _recentError = "在线刷新超过 75 秒未完成（网络超时或镜像限流）";
-            _recentModels = FilterRecent48h(_recentModels);
-            RecentScopeText.Text = $"本次在线刷新超时（75 秒），已停止等待并保留当前 {_recentModels.Count} 个缓存结果（缓存时间 {_recentFetchedAt.ToLocalTime():MM-dd HH:mm}）。点「⟳ 刷新近期」可重试。";
-            if (_recentMode) RefreshListBadges();
+            if (_modeRunIds.GetValueOrDefault(mode) != runId) return;
+            if (_listMode == mode)
+            {
+                int cnt = _modeItems.TryGetValue(mode, out var c) ? c.Count : 0;
+                RecentScopeText.Text = $"本次在线刷新超时（90 秒），已停止等待并保留当前 {cnt} 个结果。点右上角刷新按钮可重试。";
+                RefreshListBadges();
+            }
         }
         catch (Exception ex)
         {
-            if (runId != _recentRunId) return;
-            _recentError = ex.Message;
-            _recentModels = FilterRecent48h(_recentModels);
-            RecentScopeText.Text = "在线刷新失败：" + ex.Message + "（当前保留缓存列表，可点「⟳ 刷新近期」重试）";
+            if (_modeRunIds.GetValueOrDefault(mode) != runId) return;
+            _modeErrors[mode] = ex.Message;
+            if (_listMode == mode)
+            {
+                RecentScopeText.Text = "在线刷新失败：" + ex.Message + "（点右上角刷新按钮可重试）";
+                RefreshListBadges();
+            }
         }
         finally
         {
-            if (runId == _recentRunId)
+            if (_modeRunIds.GetValueOrDefault(mode) == runId)
             {
-                _recentLoading = false;
+                _loadingModes.Remove(mode);
                 UpdateRefreshBtn();
+                if (_listMode == mode) RefreshListBadges();
             }
         }
     }
 
-    private ModelItem BuildRecentItem(RecentModelRecord r)
+    private ModelItem BuildRecentItem(RecentModelRecord r, string mode)
     {
         var cm = RecentModelService.BuildCatalogModel(r, _all);
         var intro = ModelCatalog.GetIntro(cm.Id);
         var item = BuildItem(cm, intro);
-        bool isNewRepo = r.CreatedAt >= DateTimeOffset.UtcNow.Subtract(RecentModelService.Window);
-        item.Sub = $"{RecentModelService.AgeText(r.UpdatedAt)} · {r.Files.Count} 个权重包 · {(isNewRepo ? "新仓库" : "仓库更新")}";
+        string age = RecentModelService.AgeText(r.UpdatedAt);
+        string ageSeg = r.UpdatedAt > DateTimeOffset.MinValue ? $" · {age}" : "";
+        item.Sub = mode switch
+        {
+            "downloads" => $"↓ 下载 {FmtMetric(r.Downloads)} · ★ 星标 {r.Likes}{ageSeg} · {r.Files.Count} 个权重包",
+            "likes" => $"★ 星标 {r.Likes} · ↓ 下载 {FmtMetric(r.Downloads)}{ageSeg} · {r.Files.Count} 个权重包",
+            _ => $"{age} · ↓ 下载 {FmtMetric(r.Downloads)} · ★ 星标 {r.Likes} · {r.Files.Count} 个权重包",
+        };
         if (item.BadgeVis != Visibility.Visible)
         {
-            item.BadgeText = isNewRepo ? "✦ 2天内新建" : "↻ 2天内有更新";
-            item.BadgeFg = Brush(isNewRepo ? "#34D399" : "#58A6FF");
-            item.BadgeBg = Brush(isNewRepo ? "#12261A" : "#13202E");
-            item.BadgeVis = Visibility.Visible;
+            if (mode == "latest" && r.UpdatedAt >= DateTimeOffset.UtcNow.Subtract(RecentModelService.Window))
+            {
+                item.BadgeText = r.CreatedAt >= DateTimeOffset.UtcNow.Subtract(RecentModelService.Window) ? "✦ 2天内新建" : "↻ 2天内有更新";
+                item.BadgeFg = Brush("#58A6FF");
+                item.BadgeBg = Brush("#13202E");
+                item.BadgeVis = Visibility.Visible;
+            }
         }
         return item;
     }
@@ -603,36 +875,88 @@ public partial class ModelsView : UserControl
         if (!_inited) return;
         string keepId = _selected?.Id ?? "";
         var q = (SearchBox.Text ?? "").Trim();
+        SyncFamilyCombo();
+        string fam = _selectedFamily;
+        string famSuffix = fam.Length > 0 ? $" · {fam}" : "";
         var items = new List<ModelItem>();
 
-        if (_recentMode)
+        if (_listMode == "installed")
         {
-            var recentItems = new List<ModelItem>();
-            foreach (var r in FilterRecent48h(_recentModels))
+            var instItems = new List<ModelItem>();
+            foreach (var l in _localModels.OrderByDescending(l => l.Active).ThenByDescending(l => l.ConfigAlias.Length > 0).ThenBy(l => l.File, StringComparer.OrdinalIgnoreCase))
+            {
+                var cm = MakeLocalCatalogModel(l);
+                l.Base = MatchBase(_all, l.File);
+                if (fam.Length > 0 && RecentModelService.FamilyKeyOf(l.File, null) != fam) continue;
+                if (q.Length > 0 && !(cm.Name.Contains(q, StringComparison.OrdinalIgnoreCase) || l.File.Contains(q, StringComparison.OrdinalIgnoreCase)
+                                      || l.ConfigAlias.Contains(q, StringComparison.OrdinalIgnoreCase)
+                                      || (l.Base != null && (l.Base.Id.Contains(q, StringComparison.OrdinalIgnoreCase) || l.Base.Name.Contains(q, StringComparison.OrdinalIgnoreCase))))) continue;
+                instItems.Add(BuildLocalItem(l, cm));
+            }
+            CatalogTitle.Text = $"已安装{famSuffix}（{instItems.Count}）";
+            ShowListItems(instItems, keepId, selectFirst);
+            if (instItems.Count == 0)
+                SetEmptyListHint(q.Length > 0 && _localModels.Count > 0
+                    ? "没有匹配当前搜索关键词的已安装模型。\n可清空搜索框查看全部已安装模型。"
+                    : "本机 models 目录下还没有已下载完成的 .basalt 模型。\n可切到「按下载量」或「按星标」挑选合适的模型下载。");
+            return;
+        }
+
+        if (IsRankedMode(_listMode))
+        {
+            _modeItems.TryGetValue(_listMode, out var baseList);
+            List<RecentModelRecord>? rlist = baseList;
+            if (fam.Length > 0)
+            {
+                // 合并：当前榜单中属于该家族的 + 已从 HF 专项核验完该家族的完整结果
+                var merged = new Dictionary<string, RecentModelRecord>(StringComparer.OrdinalIgnoreCase);
+                if (baseList != null)
+                    foreach (var r in baseList)
+                        if (RecentModelService.FamilyKeyOf(r.Repo, r.Tags) == fam) merged[r.Repo] = r;
+                if (_familyResults.TryGetValue(fam, out var full) && full != null)
+                    foreach (var r in full) merged[r.Repo] = r;
+                rlist = merged.Values.ToList();
+            }
+            IEnumerable<RecentModelRecord> seq = rlist ?? Enumerable.Empty<RecentModelRecord>();
+            seq = _listMode switch
+            {
+                "downloads" => seq.OrderByDescending(r => r.Downloads).ThenByDescending(r => r.Likes),
+                "likes" => seq.OrderByDescending(r => r.Likes).ThenByDescending(r => r.Downloads),
+                _ => seq.OrderByDescending(r => r.UpdatedAt),
+            };
+            var rankedItems = new List<ModelItem>();
+            foreach (var r in seq)
             {
                 var cm = RecentModelService.BuildCatalogModel(r, _all);
                 var intro = ModelCatalog.GetIntro(cm.Id);
                 if (q.Length > 0 && !(cm.Name.Contains(q, StringComparison.OrdinalIgnoreCase) || cm.Repo.Contains(q, StringComparison.OrdinalIgnoreCase)
                                       || Matches(cm, intro, q) || r.Tags.Any(t => t.Contains(q, StringComparison.OrdinalIgnoreCase)))) continue;
-                recentItems.Add(BuildRecentItem(r));
+                rankedItems.Add(BuildRecentItem(r, _listMode));
             }
-            CatalogTitle.Text = $"近 2 天更新（{recentItems.Count}）";
-            _suppressSel = true;
-            ModelList.ItemsSource = recentItems;
-            var recentPick = recentItems.FirstOrDefault(i => i.Model.Id == keepId) ?? recentItems.FirstOrDefault();
-            ModelList.SelectedItem = recentPick;
-            _suppressSel = false;
-            if (recentPick != null) ShowModel(recentPick.Model);
-            else
+            CatalogTitle.Text = $"{ModeLabel(_listMode)}{famSuffix}（{rankedItems.Count}）";
+            ShowListItems(rankedItems, keepId, selectFirst);
+            if (fam.Length > 0)
             {
-                _selected = null;
-                DetailPanel.Visibility = Visibility.Collapsed;
-                EmptyHint.Visibility = Visibility.Visible;
-                EmptyHint.Text = _recentLoading
-                    ? "正在从 Hugging Face 拉取并核验近 2 天更新的模型…"
-                    : _recentError.Length > 0
-                        ? "暂时无法在线获取近期模型：\n" + _recentError + "\n\n可点左上角「刷新近期」重试（也可在设置里配置代理）。"
-                        : "近 48 小时未发现含 .basalt 权重的新更新仓库。\n可点左上角「刷新近期」重新查询。";
+                string basisTxt = _listMode == "downloads" ? "按下载量降序" : _listMode == "likes" ? "按星标降序" : "按最新更新降序";
+                if (_familyLoading.Contains(fam))
+                    RecentScopeText.Text = $"家族「{fam}」：当前先显示 {rankedItems.Count} 个已确认模型；正在从 Hugging Face 汇总并核验该家族全部仓库…";
+                else if (_familyStatus.TryGetValue(fam, out var fErr) && fErr.Length > 0 && rankedItems.Count == 0)
+                    RecentScopeText.Text = $"家族「{fam}」：{fErr}。可切换家族或点右上角刷新重试。";
+                else if (_familyResults.ContainsKey(fam))
+                    RecentScopeText.Text = $"家族「{fam}」（数据来自 Hugging Face 实时归纳）· {basisTxt} · 已核验含 .basalt 权重的模型 {rankedItems.Count} 个";
+            }
+            if (rankedItems.Count == 0)
+            {
+                bool busyHere = _loadingModes.Contains(_listMode);
+                string mErr = _modeErrors.TryGetValue(_listMode, out var me) ? me : "";
+                string msg = q.Length > 0 && (rlist?.Count ?? 0) > 0
+                    ? "当前列表中没有匹配搜索关键词的模型。\n可清空搜索框查看完整榜单。"
+                    : busyHere
+                        ? $"正在从 Hugging Face 按「{ModeLabel(_listMode)}」拉取并核验模型权重…"
+                        : (mErr.Length > 0
+                            ? $"暂时无法在线获取模型：\n{mErr}\n\n可点右上角刷新按钮重试（或在设置里检查代理）。"
+                            : "当前列表为空，点右上角刷新按钮在线拉取。");
+                SetEmptyListHint(msg);
             }
             return;
         }
@@ -642,6 +966,7 @@ public partial class ModelsView : UserControl
         foreach (var l in localOnly)
         {
             var cm = MakeLocalCatalogModel(l);
+            if (fam.Length > 0 && RecentModelService.FamilyKeyOf(l.File, null) != fam) continue;
             if (q.Length > 0 && !(cm.Name.Contains(q, StringComparison.OrdinalIgnoreCase) || l.File.Contains(q, StringComparison.OrdinalIgnoreCase)
                                   || (l.Base != null && l.Base.Id.Contains(q, StringComparison.OrdinalIgnoreCase)))) continue;
             items.Add(BuildLocalItem(l, cm));
@@ -649,14 +974,22 @@ public partial class ModelsView : UserControl
 
         foreach (var m in _all)
         {
+            if (fam.Length > 0 && RecentModelService.FamilyKeyOf(m.Id, null) != fam) continue;
             var intro = ModelCatalog.GetIntro(m.Id);
             if (q.Length > 0 && !Matches(m, intro, q)) continue;
             items.Add(BuildItem(m, intro));
         }
-        CatalogTitle.Text = $"模型目录（{_all.Count + localOnly.Count}）";
+        CatalogTitle.Text = $"全部模型{famSuffix}（{items.Count}）";
+        ShowListItems(items, keepId, selectFirst);
+        if (items.Count == 0 && fam.Length > 0)
+            SetEmptyListHint($"官方目录中暂未收录「{fam}」家族的模型。\n可切换到「按下载量」或「按星标」再选该家族，即可从 Hugging Face 拉取全部该家族模型。");
+    }
+
+    private void ShowListItems(List<ModelItem> items, string keepId, bool selectFirst)
+    {
         _suppressSel = true;
         ModelList.ItemsSource = items;
-        var pick = items.FirstOrDefault(i => i.Model.Id == keepId) ?? (selectFirst || keepId.Length == 0 ? items.FirstOrDefault() : items.FirstOrDefault());
+        var pick = items.FirstOrDefault(i => i.Model.Id == keepId) ?? items.FirstOrDefault();
         ModelList.SelectedItem = pick;
         _suppressSel = false;
         if (pick != null) ShowModel(pick.Model);
@@ -667,6 +1000,14 @@ public partial class ModelsView : UserControl
             EmptyHint.Visibility = Visibility.Visible;
             EmptyHint.Text = _all.Count == 0 ? "未找到模型目录（basalt\\docs\\models\\models.json）" : "没有匹配的模型";
         }
+    }
+
+    private void SetEmptyListHint(string message)
+    {
+        _selected = null;
+        DetailPanel.Visibility = Visibility.Collapsed;
+        EmptyHint.Visibility = Visibility.Visible;
+        EmptyHint.Text = message;
     }
 
     private void ModelList_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -1797,14 +2138,9 @@ public partial class ModelsView : UserControl
 
     // ============================================================ 目录 / 文档
 
-    private async void RefreshCatalog_Click(object sender, RoutedEventArgs e)
+    private void RefreshCatalog_Click(object sender, RoutedEventArgs e)
     {
-        if (_recentMode)
-        {
-            await RefreshRecentAsync(true, restart: true);
-            return;
-        }
-        await RefreshCatalogOnlineSafeAsync(restart: true);
+        TriggerManualRefresh();
     }
 
     private async Task RefreshCatalogOnlineSafeAsync(bool restart = false)
@@ -1938,7 +2274,7 @@ public partial class ModelsView : UserControl
         {
             try
             {
-                var recent = _recentModels.FirstOrDefault(r => string.Equals(r.Repo, m.Repo, StringComparison.OrdinalIgnoreCase));
+                var recent = _modeItems.Values.SelectMany(x => x).Concat(_recentModels).FirstOrDefault(r => string.Equals(r.Repo, m.Repo, StringComparison.OrdinalIgnoreCase));
                 var analysis = ModelCardAnalysisService.Analyze(m.Repo, text, m, recent, App.Server?.Version ?? "", _machine, _intro);
                 var newIntro = ModelCardAnalysisService.ApplyToCatalogModel(m, _intro, analysis);
                 ModelCatalog.DynamicIntros[m.Id] = newIntro;

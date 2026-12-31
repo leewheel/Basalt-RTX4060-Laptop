@@ -10,21 +10,25 @@
 <link rel="apple-touch-icon" href="web/apple-touch-icon.png" sizes="180x180">
 <link rel="preload" href="fonts/geist-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="fonts/geist-mono-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
-<script>try{var t=localStorage.getItem("basalt-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);}catch(_){}</script>
 <link rel="stylesheet" href="web/app.css">
 <link rel="stylesheet" href="web/buddy.css">
 <link rel="stylesheet" href="web/config.css">
 <link rel="stylesheet" href="web/rtl.css">
-<script src="web/i18n-en.js"></script>
-<script src="web/i18n-ar.js"></script>
-<script src="web/i18n-es.js"></script>
-<script src="web/i18n-fr.js"></script>
-<script src="web/i18n-hu.js"></script>
-<script src="web/i18n-it.js"></script>
-<script src="web/i18n-ko.js"></script>
-<script src="web/i18n-ru.js"></script>
-<script src="web/i18n-tr.js"></script>
-<script src="web/i18n-zh.js"></script>
+<script>
+// the language files: each dictionary loads when its language is picked (web/i18n.js)
+window.BASALT_LOCALE_FILES = {
+  en: { name: "English", src: "web/i18n-en.js" },
+  ar: { name: "العربية", src: "web/i18n-ar.js" },
+  es: { name: "Español", src: "web/i18n-es.js" },
+  fr: { name: "Français", src: "web/i18n-fr.js" },
+  hu: { name: "Magyar", src: "web/i18n-hu.js" },
+  it: { name: "Italiano", src: "web/i18n-it.js" },
+  ko: { name: "한국어", src: "web/i18n-ko.js" },
+  ru: { name: "Русский", src: "web/i18n-ru.js" },
+  tr: { name: "Türkçe", src: "web/i18n-tr.js" },
+  zh: { name: "中文", src: "web/i18n-zh.js" },
+};
+</script>
 <script src="web/i18n.js"></script>
 <script defer src="web/logs.js"></script>
 <script defer src="web/topbar.js"></script>
@@ -34,7 +38,6 @@
 <script defer src="web/marked.js"></script>
 <script defer src="web/buddy-art.js"></script>
 <script defer src="web/buddy.js"></script>
-<script defer src="web/inspector.js"></script>
 <script defer src="web/chat.js"></script>
 <script defer src="web/config.js"></script>
 <script defer src="web/console-kit.js"></script>
@@ -59,13 +62,13 @@
     </div>
     <div class="col pc">
       <div class="k" id="pre-k" data-i18n="static.main.prefill">Prefill</div>
-      <div class="hd"><div class="v mid" id="pre-v">-</div><div class="sub" id="pre-sub"></div><div class="pre-bar" id="pre-bar" hidden></div></div>
+      <div class="hd"><div class="v mid" id="pre-v">-</div><div class="sub" id="pre-sub"></div></div>
       <div class="ch big" id="pre-chart"></div>
     </div>
     <div class="none" id="none" hidden></div>
     <div class="col exp">
       <div class="k" id="exp-h" data-i18n="static.main.experts">Experts</div>
-      <div class="hd"><div class="v mid" id="exp-v">-</div><div class="sub leg" id="exp-leg"></div><div class="strata-bar" id="exp-strata" hidden></div></div>
+      <div class="hd"><div class="v mid" id="exp-v">-</div><div class="sub leg" id="exp-leg"></div></div>
       <div class="mapw"><div class="map" id="exp-map"></div><div class="key" id="exp-key"></div></div>
     </div>
   </section>
@@ -75,7 +78,6 @@
     <nav class="tabs" aria-label="Details" data-i18n-aria-label="static.main.details">
       <div id="tabs" role="tablist"></div>
       <span class="grow"></span>
-      <div class="gpu-vitals" id="gpu-vitals" hidden></div>
       <div class="tog" id="lfilter" role="group" aria-label="Log level" data-i18n-aria-label="static.main.logLevel" hidden>
         <button type="button" data-f="all" aria-pressed="true" data-i18n="static.main.all">All</button><span aria-hidden="true">·</span><button type="button" data-f="warn" aria-pressed="false" data-i18n="static.main.warnings">Warnings</button>
       </div>
@@ -105,10 +107,6 @@
         <span class="grow"></span>
         <button type="button" class="btn q sm" id="clear" data-i18n="static.monitor.clearAll">Clear all</button>
       </div>
-      <div class="mon-actions">
-        <button type="button" class="btn q sm" id="follow" aria-pressed="false" data-i18n="inspect.follow"></button>
-        <button type="button" class="btn q sm" id="capture" disabled aria-pressed="false" data-i18n="inspect.capture" data-i18n-title="inspect.cost"></button>
-      </div>
       <div class="mon-list" id="rows" role="listbox" aria-label="Requests" data-i18n-aria-label="static.monitor.requests"></div>
     </section>
 
@@ -117,10 +115,7 @@
       <div class="mon-page" id="sel" hidden>
         <div class="mon-col">
           <button type="button" class="mon-back" id="back" data-i18n="static.monitor.requests">Requests</button>
-          <div class="mon-heading">
-            <div class="mon-kick" id="d-kick"></div>
-            <button type="button" id="open-inspection" data-inspect class="btn q sm" aria-expanded="false" aria-controls="request-inspect" data-i18n="inspect.title"></button>
-          </div>
+          <div class="mon-kick" id="d-kick"></div>
           <nav class="tabs" aria-label="Request content" data-i18n-aria-label="static.monitor.requestContent">
             <div id="mtabs" role="tablist"></div>
             <span class="grow"></span>
@@ -132,21 +127,6 @@
         <dl class="mon-side" id="d-side"></dl>
       </div>
     </article>
-    <aside id="request-inspect" hidden data-i18n-aria-label="inspect.title">
-      <header><strong data-i18n="inspect.title"></strong><span class="source"></span>
-        <button type="button" class="btn q sm" id="close-inspection" data-i18n="chat.close"></button>
-      </header>
-      <div id="trace-body" hidden>
-        <h3 data-i18n="chat.thinking"></h3>
-        <div class="trace-text" id="trace-thinking" dir="auto" tabindex="0"></div>
-        <details class="trace-answer" id="trace-answer"><summary data-i18n="monitor.answer"></summary>
-          <div class="trace-text" id="trace-output" dir="auto" tabindex="0"></div>
-        </details>
-        <p id="trace-cut" data-i18n="monitor.read.cutShortNote" hidden></p>
-        <p class="empty"></p>
-        <div class="measure" hidden></div>
-      </div>
-    </aside>
   </div>
 </main>
 

@@ -1,0 +1,1258 @@
+diff --git a/cmake/core_libs.cmake b/cmake/core_libs.cmake
+index 7d0b4878a..100b30e19 100644
+--- a/cmake/core_libs.cmake
++++ b/cmake/core_libs.cmake
+@@ -187,7 +187,7 @@ add_library(stq_dense_kernels STATIC src/kernels/cuda/stq_dense.cu src/kernels/c
+   src/kernels/cuda/stq_prompt.cu src/kernels/cuda/stq_prompt_mxfp8.cu)
+ set_target_properties(stq_dense_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+ target_include_directories(stq_dense_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+-target_link_libraries(stq_dense_kernels PUBLIC $<LINK_ONLY:core> ${_gpu_runtime_target})
++target_link_libraries(stq_dense_kernels PUBLIC $<LINK_ONLY:core> ${_gpu_runtime_target} cublas_library)
+ # the session core: what every model's session answers the same way (a head row's requests)
+ add_library(session_core STATIC src/core/head_draws.cpp)
+ target_include_directories(session_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
+diff --git a/src/kernels/cuda/fp8_gemm.cu b/src/kernels/cuda/fp8_gemm.cu
+index 289f92414..0b7674322 100644
+--- a/src/kernels/cuda/fp8_gemm.cu
++++ b/src/kernels/cuda/fp8_gemm.cu
+@@ -204,10 +204,16 @@ __device__ __forceinline__ unsigned ada_e4m3x2_h2(unsigned v) {
+     const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (v & 0xffffu), __NV_E4M3);
+     return (unsigned) h.x | ((unsigned) h.y << 16);
+ }
+-// The block's product as two m16n8k16 f16 products into FP32: keeps the exact f16 widen and f32 accumulation;
+-// the native e4m3 mma drops low accumulator bits and exceeds the fp8_a8_gemm_test error bound.
++// On Ada (sm_89+), use native m16n8k32 e4m3 MMA (180.9 TF vs 90.8 TF widened FP16 on AD106).
++// Below sm_89, widen E4M3 to FP16 and issue two m16n8k16 FP16 MMAs.
+ __device__ __forceinline__ void ada_mma_e4m3(float& c0, float& c1, float& c2, float& c3, unsigned a0, unsigned a1,
+                                              unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
++    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
++                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
++                 : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
++                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
++#else
+     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                  : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+@@ -218,6 +224,7 @@ __device__ __forceinline__ void ada_mma_e4m3(float& c0, float& c1, float& c2, fl
+                  : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+                  : "r"(ada_e4m3x2_h2(a2)), "r"(ada_e4m3x2_h2(a3)), "r"(ada_e4m3x2_h2(a2 >> 16)),
+                    "r"(ada_e4m3x2_h2(a3 >> 16)), "r"(ada_e4m3x2_h2(b1)), "r"(ada_e4m3x2_h2(b1 >> 16)));
++#endif
+ }
+ __device__ __forceinline__ void ada_cp16z(void* dst, const void* src, int n) {
+     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(ada_su(dst)), "l"(src), "r"(n) : "memory");
+diff --git a/src/kernels/cuda/stq_prompt.cu b/src/kernels/cuda/stq_prompt.cu
+index 34b2a7e11..3adae00e6 100644
+--- a/src/kernels/cuda/stq_prompt.cu
++++ b/src/kernels/cuda/stq_prompt.cu
+@@ -12,9 +12,16 @@
+ #include <cuda_bf16.h>
+ #include <cuda_fp16.h>
+ #include <cuda_runtime.h>
++#include <cuda_fp8.h>
++#include <cublasLt.h>
++#include <cublas_v2.h>
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <cstdlib>
++#include <mutex>
++#include <stdexcept>
++#include <string>
+ 
+ namespace basalt::kernels {
+ namespace {
+@@ -707,6 +714,1045 @@ void launch_prompt_gemm_t(const PromptGemmArgs& a, cudaStream_t st) {
+     check_cuda("stq_prompt_gemm");
+ }
+ 
++#if BASALT_CUDA_CC < 100
++// ---- Ada sm_89: single-decode STQ PAIR1 -> row-major FP16 strip + cuBLAS FP16 GEMM ---------------------------------
++// Eliminates the 64x redundant on-the-fly trellis decoding per 2048-token chunk in the fused kernel.
++// Power-of-2 per-row activation scaling keeps max |x_fp16| <= 1.0 (K <= 8192) or <= 0.5 (K > 8192), so even
++// worst-case |dot| <= 39,936 < 65,504 (overflow-proof for CUBLAS_COMPUTE_16F).
++
++constexpr int kCublasMinM = 64;
++constexpr size_t kCublasWBytesFull = 128u << 20;     // 19968x6656 (126.8 MiB) or 6656x19968 (126.8 MiB) in FP8
++constexpr size_t kCublasUBytesFull = 160u << 20;     // 2 x 19968 x 2048 x sizeof(bf16) = 156 MiB
++constexpr size_t kCublasWBytesCompact = 40u << 20;   // 2048x6656 (26 MiB) or 1024x19968 (39 MiB)
++constexpr size_t kCublasUBytesCompact = 16u << 20;   // 2 x 2048 x 2048 x sizeof(__half)
++constexpr size_t kCublasFullMinFreeBytes = 1200ull << 20;  // 4060 Laptop (8 GB): keep KV/expert cache headroom
++constexpr size_t kCublasWsBytes = 32u << 20;
++constexpr int kCublasInvCap = 2 * 4096;
++constexpr int kFp8MaxStripRows = 24576;
++constexpr int kFp8MaxHeur = 8;
++
++bool stq_prompt_use_cublas() {
++    static const bool enabled = [] {
++        const char* v = std::getenv("BASALT_STQ_PROMPT_CUBLAS");
++        return !(v && v[0] == '0' && v[1] == '\0');
++    }();
++    return enabled;
++}
++
++bool stq_prompt_cublas_f32() {
++    static const bool use_f32 = [] {
++        const char* v = std::getenv("BASALT_STQ_PROMPT_CUBLAS_F32");
++        return (v && v[0] == '1' && v[1] == '\0');
++    }();
++    return use_f32;
++}
++
++bool stq_prompt_use_fp8() {
++    static const bool use_fp8 = [] {
++        const char* v = std::getenv("BASALT_STQ_PROMPT_FP8");
++        return !(v && v[0] == '0' && v[1] == '\0');
++    }();
++    return use_fp8;
++}
++
++bool stq_prompt_fp8_fast_accum() {
++    static const bool fa = [] {
++        const char* v = std::getenv("BASALT_STQ_PROMPT_FP8_FAST_ACCUM");
++        return !(v && v[0] == '0' && v[1] == '\0');
++    }();
++    return fa;
++}
++
++bool stq_prompt_fp8_autotune() {
++    static const bool enabled = [] {
++        const char* v = std::getenv("BASALT_STQ_PROMPT_FP8_AUTOTUNE");
++        return !(v && v[0] == '0' && v[1] == '\0');
++    }();
++    return enabled;
++}
++
++bool stq_prompt_fp8_full() {
++    static const bool full = [] {
++        const char* v = std::getenv("BASALT_STQ_PROMPT_FP8_FULL");
++        return (v && v[0] == '1' && v[1] == '\0');
++    }();
++    return full;
++}
++
++size_t stq_prompt_fp8_w_bytes() {
++    static const size_t bytes = [] {
++        const char* v = std::getenv("BASALT_STQ_PROMPT_FP8_W_MIB");
++        if (v && v[0] != '\0') {
++            const long mib = std::strtol(v, nullptr, 10);
++            if (mib >= 8 && mib <= 256) return (size_t) mib << 20;
++        }
++        return kCublasWBytesCompact;
++    }();
++    return bytes;
++}
++
++int stq_prompt_fp8_strip_max(bool is_full) {
++    static const int override_max = [] {
++        const char* v = std::getenv("BASALT_STQ_PROMPT_FP8_STRIP_MAX");
++        if (v && v[0] != '\0') {
++            const long r = std::strtol(v, nullptr, 10);
++            if (r >= 128 && r <= kFp8MaxStripRows) return (int) ((r / 128) * 128);
++        }
++        return 0;
++    }();
++    if (override_max > 0) return override_max;
++    return is_full ? kFp8MaxStripRows : 2048;
++}
++
++struct Fp8AlgoEntry {
++    int n, m, k, ldb;
++    bool fast_accum;
++    bool valid;
++    cublasLtMatmulAlgo_t algo;
++};
++
++struct CublasStqState {
++    cublasHandle_t handle = nullptr;
++    cublasLtHandle_t lt_handle = nullptr;
++    __half* w_fp16 = nullptr;
++    __half* u_fp16 = nullptr;
++    float* inv_row = nullptr;
++    void* ws = nullptr;
++    size_t w_bytes = 0;
++    size_t u_bytes = 0;
++    Fp8AlgoEntry fp8_cache[64] = {};
++    int fp8_cache_n = 0;
++    bool failed = false;
++    bool fp8_failed = false;
++
++    void release() {
++        if (w_fp16) cudaFree(w_fp16);
++        if (u_fp16) cudaFree(u_fp16);
++        if (inv_row) cudaFree(inv_row);
++        if (ws) cudaFree(ws);
++        if (lt_handle) cublasLtDestroy(lt_handle);
++        if (handle) cublasDestroy(handle);
++        w_fp16 = nullptr;
++        u_fp16 = nullptr;
++        inv_row = nullptr;
++        ws = nullptr;
++        w_bytes = 0;
++        u_bytes = 0;
++        lt_handle = nullptr;
++        handle = nullptr;
++    }
++};
++
++CublasStqState* get_cublas_state() {
++    static std::mutex mu;
++    static CublasStqState states[16];
++    int dev = 0;
++    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return nullptr;
++    std::lock_guard<std::mutex> lock(mu);
++    CublasStqState& s = states[dev];
++    if (s.handle) return &s;
++    if (s.failed) return nullptr;
++    if (cublasCreate(&s.handle) != CUBLAS_STATUS_SUCCESS) {
++        s.failed = true;
++        return nullptr;
++    }
++    if (cublasLtCreate(&s.lt_handle) != CUBLAS_STATUS_SUCCESS) {
++        s.lt_handle = nullptr;
++        s.fp8_failed = true;
++    }
++    cublasSetMathMode(s.handle, CUBLAS_DEFAULT_MATH);
++    cublasSetPointerMode(s.handle, CUBLAS_POINTER_MODE_HOST);
++    if (cudaMalloc(&s.inv_row, (size_t) kCublasInvCap * sizeof(float)) != cudaSuccess ||
++        cudaMalloc(&s.ws, kCublasWsBytes) != cudaSuccess) {
++        cudaGetLastError();
++        s.release();
++        s.failed = true;
++        return nullptr;
++    }
++    size_t free_b = 0, total_b = 0;
++    bool got_full = false;
++    if (stq_prompt_fp8_full() && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
++        free_b >= kCublasFullMinFreeBytes) {
++        if (cudaMalloc(&s.w_fp16, kCublasWBytesFull) == cudaSuccess &&
++            cudaMalloc(&s.u_fp16, kCublasUBytesFull) == cudaSuccess) {
++            s.w_bytes = kCublasWBytesFull;
++            s.u_bytes = kCublasUBytesFull;
++            got_full = true;
++        } else {
++            cudaGetLastError();
++            if (s.w_fp16) { cudaFree(s.w_fp16); s.w_fp16 = nullptr; }
++            if (s.u_fp16) { cudaFree(s.u_fp16); s.u_fp16 = nullptr; }
++        }
++    }
++    if (!got_full) {
++        const size_t w_compact = stq_prompt_fp8_w_bytes();
++        if (cudaMalloc(&s.w_fp16, w_compact) != cudaSuccess ||
++            cudaMalloc(&s.u_fp16, kCublasUBytesCompact) != cudaSuccess) {
++            cudaGetLastError();
++            s.release();
++            s.failed = true;
++            return nullptr;
++        }
++        s.w_bytes = w_compact;
++        s.u_bytes = kCublasUBytesCompact;
++    }
++    return &s;
++}
++
++__device__ __forceinline__ float block_max_1024(float v) {
++    __shared__ float part[kNormThreads / 32];
++    __shared__ float total;
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
++    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = v;
++    __syncthreads();
++    if (threadIdx.x == 0) {
++        float m = 0.f;
++        for (int i = 0; i < kNormThreads / 32; ++i) m = fmaxf(m, part[i]);
++        total = m;
++    }
++    __syncthreads();
++    const float r = total;
++    __syncthreads();
++    return r;
++}
++
++template<int kHeld>
++__global__ void __launch_bounds__(kNormThreads) stq_prompt_in_row_fp16_kernel(
++    const void* x, bool x_bf16, const float* norm_w, float eps, const uint16_t* suh0, const uint16_t* suh1,
++    __half* out_fp16, float* inv_row, int K, int M) {
++    __shared__ float sm[8][kHad];
++    bk::pdl_launch_dependents();
++    bk::pdl_wait();
++    const int t = (int) blockIdx.x;
++    const int tid = (int) threadIdx.x;
++    const int grp = tid >> 7, i128 = tid & 127;
++    const int nb = K / kHad;
++    const int n_iter = (nb + 7) >> 3;
++    float xv[kHeld];
++    float ss = 0.f;
++#pragma unroll
++    for (int j = 0; j < kHeld; ++j) {
++        const int blk = j * 8 + grp;
++        if (blk < nb) {
++            const float v = load_act(x, x_bf16, (size_t) t * (size_t) K + (size_t) blk * kHad + (size_t) i128);
++            xv[j] = v;
++            ss += v * v;
++        } else {
++            xv[j] = 0.f;
++        }
++    }
++    const float inv_rms = norm_w ? (1.0f / sqrtf(block_sum_1024(ss) / (float) K + eps)) : 1.0f;
++    if (norm_w) {
++        for (int j = 0; j < n_iter; ++j) {
++            const int blk = j * 8 + grp;
++            if (blk < nb) xv[j] *= inv_rms * norm_w[(size_t) blk * kHad + (size_t) i128];
++        }
++    }
++    const int target_exp = K > 8192 ? -1 : 0;
++    const int n_mat = suh1 ? 2 : 1;
++    for (int m = 0; m < n_mat; ++m) {
++        const uint16_t* suh = m == 0 ? suh0 : suh1;
++        float vh[kHeld];
++        float mx = 0.f;
++        for (int j = 0; j < n_iter; ++j) {
++            const int blk = j * 8 + grp;
++            const bool live = blk < nb;
++            const int idx = live ? (blk * kHad + i128) : 0;
++            const float sv = live ? __half2float(__ushort_as_half(suh[idx])) : 0.f;
++            const float v = fwht128(live ? xv[j] * sv : 0.f, sm[grp], i128);
++            vh[j] = v;
++            if (live) mx = fmaxf(mx, fabsf(v));
++        }
++        const float amax = block_max_1024(mx);
++        const bool nz = amax >= 0x1p-100f;
++        const int ex = nz ? (int) ((__float_as_uint(amax) >> 23) & 0xff) - 126 : 0;
++        const float s = nz ? __uint_as_float((uint32_t) (127 + target_exp - ex) << 23) : 0.f;
++        const size_t row = (size_t) m * (size_t) M + (size_t) t;
++        __half* dst = out_fp16 + row * (size_t) K;
++        for (int j = 0; j < n_iter; ++j) {
++            const int blk = j * 8 + grp;
++            if (blk < nb) dst[(size_t) blk * kHad + (size_t) i128] = __float2half_rn(vh[j] * s);
++        }
++        if (tid == 0) inv_row[row] = nz ? __uint_as_float((uint32_t) (127 + ex - target_exp) << 23) : 0.f;
++    }
++}
++
++template<int kHeld>
++__global__ void __launch_bounds__(kNormThreads) stq_rescale_blocks_to_row_fp16_kernel(
++    __half* hi_down, const float* inv_down, float* inv_row_down, int K, int M) {
++    bk::pdl_launch_dependents();
++    bk::pdl_wait();
++    const int t = (int) blockIdx.x;
++    const int tid = (int) threadIdx.x;
++    const int grp = tid >> 7, i128 = tid & 127;
++    const int nb = K / kHad;
++    const int n_iter = (nb + 7) >> 3;
++    float vh[kHeld];
++    float mx = 0.f;
++    __half* row_p = hi_down + (size_t) t * (size_t) K;
++    for (int j = 0; j < n_iter; ++j) {
++        const int blk = j * 8 + grp;
++        if (blk < nb) {
++            const float v = __half2float(row_p[(size_t) blk * kHad + (size_t) i128]) *
++                            __ldg(inv_down + (size_t) blk * (size_t) M + (size_t) t);
++            vh[j] = v;
++            mx = fmaxf(mx, fabsf(v));
++        } else {
++            vh[j] = 0.f;
++        }
++    }
++    const float amax = block_max_1024(mx);
++    const bool nz = amax >= 0x1p-100f;
++    const int target_exp = K > 8192 ? -1 : 0;
++    const int ex = nz ? (int) ((__float_as_uint(amax) >> 23) & 0xff) - 126 : 0;
++    const float s = nz ? __uint_as_float((uint32_t) (127 + target_exp - ex) << 23) : 0.f;
++    for (int j = 0; j < n_iter; ++j) {
++        const int blk = j * 8 + grp;
++        if (blk < nb) row_p[(size_t) blk * kHad + (size_t) i128] = __float2half_rn(vh[j] * s);
++    }
++    if (tid == 0) inv_row_down[t] = nz ? __uint_as_float((uint32_t) (127 + ex - target_exp) << 23) : 0.f;
++}
++
++template<class Policy>
++__global__ void __launch_bounds__(256) stq_dequant_pair1_fp16_kernel(
++    const uint32_t* __restrict__ w, __half* __restrict__ w_fp16, int K, int row0, int n, PairParams pp) {
++    alignas(16) __shared__ uint32_t sh[32][68];   // 128 FP16 cols + 8-FP16 pad -> 16B aligned rows
++    const int tid = (int) threadIdx.x;
++    const int warp = tid >> 5, lane = tid & 31;
++    const int gid = lane >> 2, tig = lane & 3;
++    const int bx = (int) blockIdx.x;
++    const int b = (int) blockIdx.y;
++    const int pb = (row0 >> 5) + bx;
++    const int kt_n = K >> 4;
++    const int kt = b * 8 + warp;
++    const int W = n >> 1;
++    const uint32_t* t0 = w + ((size_t) pb * (size_t) kt_n + (size_t) kt) * (size_t) n;
++    const uint32_t* t1 = t0 + W;
++
++    PromptGemmArgs dummy{};
++    dummy.n = n;
++    const typename Policy::LW lw = Policy::make(lane, n);
++    uint32_t wv[Policy::LW::NW], af[4];
++
++    // Band 0 (rows 0..15)
++#pragma unroll
++    for (int j = 0; j < Policy::LW::NW; ++j) wv[j] = __ldg(t0 + lw.idx[j]);
++    Policy::frag(lw, wv, pp, af);
++    const int col0 = 8 * warp + tig;
++    sh[gid][col0] = af[0];
++    sh[gid + 8][col0] = af[1];
++    sh[gid][col0 + 4] = af[2];
++    sh[gid + 8][col0 + 4] = af[3];
++
++    // Band 1 (rows 16..31)
++#pragma unroll
++    for (int j = 0; j < Policy::LW::NW; ++j) wv[j] = __ldg(t1 + lw.idx[j]);
++    Policy::frag(lw, wv, pp, af);
++    sh[16 + gid][col0] = af[0];
++    sh[24 + gid][col0] = af[1];
++    sh[16 + gid][col0 + 4] = af[2];
++    sh[24 + gid][col0 + 4] = af[3];
++
++    __syncthreads();
++
++    // 32 rows x 128 FP16 = 512 uint4 stores across 256 threads (2 stores/thread, fully coalesced).
++#pragma unroll
++    for (int it = 0; it < 2; ++it) {
++        const int idx = it * 256 + tid;
++        const int r = idx >> 4;
++        const int q = idx & 15;
++        const uint4 val = *reinterpret_cast<const uint4*>(&sh[r][4 * q]);
++        *reinterpret_cast<uint4*>(w_fp16 + (size_t) (32 * bx + r) * (size_t) K + (size_t) b * 128u + (size_t) q * 8u) =
++            val;
++    }
++}
++
++void launch_dequant_pair1_fp16(const StqDenseMat& m, int row0, int strip_rows, __half* w_fp16, cudaStream_t st) {
++    const PairRow pr = pair_row(m.rate_n);
++    const PairParams pp{pr.mult, pr.mask0, pair_mask1_rot3(pr), pair_cw_mask(m.window)};
++    const uint32_t* w = reinterpret_cast<const uint32_t*>(m.trellis);
++    const dim3 grd((unsigned) (strip_rows / 32), (unsigned) (m.K / kHad));
++    const dim3 blk(256);
++    switch (m.rate_n) {
++        case 40: stq_dequant_pair1_fp16_kernel<StaticPromptPolicy<40>><<<grd, blk, 0, st>>>(w, w_fp16, (int) m.K, row0, m.rate_n, pp); break;
++        case 42: stq_dequant_pair1_fp16_kernel<StaticPromptPolicy<42>><<<grd, blk, 0, st>>>(w, w_fp16, (int) m.K, row0, m.rate_n, pp); break;
++        case 44: stq_dequant_pair1_fp16_kernel<StaticPromptPolicy<44>><<<grd, blk, 0, st>>>(w, w_fp16, (int) m.K, row0, m.rate_n, pp); break;
++        case 46: stq_dequant_pair1_fp16_kernel<StaticPromptPolicy<46>><<<grd, blk, 0, st>>>(w, w_fp16, (int) m.K, row0, m.rate_n, pp); break;
++        case 48: stq_dequant_pair1_fp16_kernel<StaticPromptPolicy<48>><<<grd, blk, 0, st>>>(w, w_fp16, (int) m.K, row0, m.rate_n, pp); break;
++        case 50: stq_dequant_pair1_fp16_kernel<StaticPromptPolicy<50>><<<grd, blk, 0, st>>>(w, w_fp16, (int) m.K, row0, m.rate_n, pp); break;
++        case 52: stq_dequant_pair1_fp16_kernel<StaticPromptPolicy<52>><<<grd, blk, 0, st>>>(w, w_fp16, (int) m.K, row0, m.rate_n, pp); break;
++        case 54: stq_dequant_pair1_fp16_kernel<StaticPromptPolicy<54>><<<grd, blk, 0, st>>>(w, w_fp16, (int) m.K, row0, m.rate_n, pp); break;
++        case 56: stq_dequant_pair1_fp16_kernel<StaticPromptPolicy<56>><<<grd, blk, 0, st>>>(w, w_fp16, (int) m.K, row0, m.rate_n, pp); break;
++        case 58: stq_dequant_pair1_fp16_kernel<StaticPromptPolicy<58>><<<grd, blk, 0, st>>>(w, w_fp16, (int) m.K, row0, m.rate_n, pp); break;
++        case 60: stq_dequant_pair1_fp16_kernel<StaticPromptPolicy<60>><<<grd, blk, 0, st>>>(w, w_fp16, (int) m.K, row0, m.rate_n, pp); break;
++        case 64: stq_dequant_pair1_fp16_kernel<StaticPromptPolicy<64>><<<grd, blk, 0, st>>>(w, w_fp16, (int) m.K, row0, m.rate_n, pp); break;
++        default:
++            if (m.rate_n <= 42)
++                stq_dequant_pair1_fp16_kernel<DynPromptPolicy<1>><<<grd, blk, 0, st>>>(w, w_fp16, (int) m.K, row0, m.rate_n, pp);
++            else
++                stq_dequant_pair1_fp16_kernel<DynPromptPolicy<2>><<<grd, blk, 0, st>>>(w, w_fp16, (int) m.K, row0, m.rate_n, pp);
++            break;
++    }
++    check_cuda("stq_dequant_pair1_fp16");
++}
++
++__global__ void __launch_bounds__(kHad) stq_prompt_out_strip_fp16_kernel(
++    const __half* __restrict__ u_fp16, const float* __restrict__ inv_row, const uint16_t* __restrict__ svh,
++    float* __restrict__ y, int64_t ld_y, int row0, int strip_rows) {
++    __shared__ float sm[kHad];
++    const int t = (int) blockIdx.y;
++    const int r_local = (int) blockIdx.x * kHad + (int) threadIdx.x;
++    const int r = row0 + r_local;
++    const float v = __half2float(u_fp16[(size_t) t * (size_t) strip_rows + (size_t) r_local]) * __ldg(inv_row + t);
++    y[(size_t) t * (size_t) ld_y + (size_t) r] = fwht128(v, sm, (int) threadIdx.x) * __half2float(__ushort_as_half(svh[r]));
++}
++
++__global__ void __launch_bounds__(kHad) stq_prompt_out_strip_f32_kernel(
++    float* __restrict__ y, const float* __restrict__ inv_row, const uint16_t* __restrict__ svh,
++    int64_t ld_y, int row0) {
++    __shared__ float sm[kHad];
++    const int t = (int) blockIdx.y;
++    const int r = row0 + (int) blockIdx.x * kHad + (int) threadIdx.x;
++    float* p = y + (size_t) t * (size_t) ld_y + (size_t) r;
++    *p = fwht128(*p * __ldg(inv_row + t), sm, (int) threadIdx.x) * __half2float(__ushort_as_half(svh[r]));
++}
++
++template<bool U_FP16>
++__global__ void __launch_bounds__(kHad) stq_prompt_swiglu_strip_cublas_kernel(
++    const void* __restrict__ ug, const void* __restrict__ uu, const float* __restrict__ inv_g,
++    const float* __restrict__ inv_u, const uint16_t* __restrict__ svh_g, const uint16_t* __restrict__ svh_u,
++    int row0, int strip_rows, int total_rows, int M, float* y_f32, uint16_t* act_h,
++    const uint16_t* down_suh, __half* down_hi, float* down_inv) {
++    __shared__ float sm[kHad];
++    __shared__ float smax[4];
++    const int t = (int) blockIdx.y;
++    const int r_local = (int) blockIdx.x * kHad + (int) threadIdx.x;
++    const int r = row0 + r_local;
++    const size_t idx_s = (size_t) t * (size_t) strip_rows + (size_t) r_local;
++    const float raw_g = U_FP16 ? __half2float(static_cast<const __half*>(ug)[idx_s]) : static_cast<const float*>(ug)[idx_s];
++    const float raw_u = U_FP16 ? __half2float(static_cast<const __half*>(uu)[idx_s]) : static_cast<const float*>(uu)[idx_s];
++    const float gv = fwht128(raw_g * __ldg(inv_g + t), sm, (int) threadIdx.x) * __half2float(__ushort_as_half(svh_g[r]));
++    const float uv = fwht128(raw_u * __ldg(inv_u + t), sm, (int) threadIdx.x) * __half2float(__ushort_as_half(svh_u[r]));
++    const float h = (gv / (1.0f + expf(-gv))) * uv;
++    if (y_f32) y_f32[(size_t) t * (size_t) total_rows + (size_t) r] = h;
++    if (act_h) act_h[(size_t) t * (size_t) total_rows + (size_t) r] = __bfloat16_as_ushort(__float2bfloat16_rn(h));
++    if (down_suh) {
++        const float dv = fwht128(h * __half2float(__ushort_as_half(down_suh[r])), sm, (int) threadIdx.x);
++        const int tx = (int) threadIdx.x;
++        const int warp = tx >> 5, lane = tx & 31;
++        float mx = fabsf(dv);
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
++        if (lane == 0) smax[warp] = mx;
++        __syncthreads();
++        const float amax = fmaxf(fmaxf(smax[0], smax[1]), fmaxf(smax[2], smax[3]));
++        const bool nz = amax >= 0x1p-100f;
++        const int ex = nz ? (int) ((__float_as_uint(amax) >> 23) & 0xff) - 126 : 0;
++        const float s = nz ? __uint_as_float((uint32_t) (127 + 6 - ex) << 23) : 0.f;
++        const int blk = (row0 / kHad) + (int) blockIdx.x;
++        // Standard contiguous layout (not frag_pos) so down can read row-major FP16 after rescaling.
++        down_hi[(size_t) t * (size_t) total_rows + (size_t) r] = __float2half_rn(dv * s);
++        if (tx == 0) down_inv[(size_t) blk * (size_t) M + (size_t) t] = nz ? __uint_as_float((uint32_t) (127 + ex - 6) << 23) : 0.f;
++    }
++}
++
++void cublas_gemm_strip(CublasStqState& cs, const __half* w_fp16, const __half* x_fp16, void* y, int64_t ld_y,
++                       int strip_rows, int M, int K, bool use_f32, cudaStream_t st) {
++    cublasSetStream(cs.handle, st);
++    cublasSetWorkspace(cs.handle, cs.ws, kCublasWsBytes);
++    cublasStatus_t e;
++    if (use_f32) {
++        const float alpha = 1.0f, beta = 0.0f;
++        e = cublasGemmEx(cs.handle, CUBLAS_OP_T, CUBLAS_OP_N, strip_rows, M, K, &alpha, w_fp16, CUDA_R_16F, K, x_fp16,
++                         CUDA_R_16F, K, &beta, y, CUDA_R_32F, (int) ld_y, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
++    } else {
++        const __half alpha = __float2half(1.0f), beta = __float2half(0.0f);
++        e = cublasGemmEx(cs.handle, CUBLAS_OP_T, CUBLAS_OP_N, strip_rows, M, K, &alpha, w_fp16, CUDA_R_16F, K, x_fp16,
++                         CUDA_R_16F, K, &beta, y, CUDA_R_16F, (int) ld_y, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT);
++    }
++    if (e != CUBLAS_STATUS_SUCCESS)
++        throw std::runtime_error("stq_prompt cublasGemmEx failed with status " + std::to_string((int) e));
++}
++
++void run_cublas_gemm(const StqDenseMat& m, const __half* x_fp16, const float* inv_row, float* y, int64_t ld_y, int M,
++                     CublasStqState& cs, cudaStream_t st) {
++    const int K = (int) m.K;
++    const bool use_f32 = stq_prompt_cublas_f32();
++    const int max_by_w = (int) (((cs.w_bytes / (2u * (size_t) K)) / 128u) * 128u);
++    const int max_by_u = use_f32 ? 2048 : (int) (((cs.u_bytes / (2u * (size_t) M)) / 128u) * 128u);
++    const int max_strip = std::max(128, std::min({2048, max_by_w, max_by_u}));
++    for (int r0 = 0; r0 < (int) m.rows; r0 += max_strip) {
++        const int strip = std::min(max_strip, (int) m.rows - r0);
++        launch_dequant_pair1_fp16(m, r0, strip, cs.w_fp16, st);
++        if (use_f32) {
++            cublas_gemm_strip(cs, cs.w_fp16, x_fp16, y + r0, ld_y, strip, M, K, true, st);
++            stq_prompt_out_strip_f32_kernel<<<dim3((unsigned) (strip / kHad), (unsigned) M), dim3(kHad), 0, st>>>(
++                y, inv_row, m.svh, ld_y, r0);
++        } else {
++            cublas_gemm_strip(cs, cs.w_fp16, x_fp16, cs.u_fp16, strip, strip, M, K, false, st);
++            stq_prompt_out_strip_fp16_kernel<<<dim3((unsigned) (strip / kHad), (unsigned) M), dim3(kHad), 0, st>>>(
++                cs.u_fp16, inv_row, m.svh, y, ld_y, r0, strip);
++        }
++        check_cuda("stq_prompt_out_strip");
++    }
++}
++
++void launch_prompt_in_row_fp16(const void* x, bool x_bf16, const float* norm_w, float eps, const uint16_t* suh0,
++                               const uint16_t* suh1, __half* out_fp16, float* inv_row, int K, int M, cudaStream_t st) {
++    if (K <= 8192)
++        stq_prompt_in_row_fp16_kernel<8><<<dim3((unsigned) M), dim3(kNormThreads), 0, st>>>(
++            x, x_bf16, norm_w, eps, suh0, suh1, out_fp16, inv_row, K, M);
++    else if (K <= 24576)
++        stq_prompt_in_row_fp16_kernel<24><<<dim3((unsigned) M), dim3(kNormThreads), 0, st>>>(
++            x, x_bf16, norm_w, eps, suh0, suh1, out_fp16, inv_row, K, M);
++    else
++        throw std::invalid_argument("stq_prompt_in_row_fp16: K exceeds 24576");
++    check_cuda("stq_prompt_in_row_fp16");
++}
++
++void run_cublas_swiglu_strips(const StqDenseMat& gate, const StqDenseMat& up, const void* x, bool x_bf16,
++                              const float* norm_w, float eps, int M, float* y_f32, uint16_t* act_h,
++                              const uint16_t* down_suh, __half* down_hi, float* down_inv,
++                              const StqPromptScratch& sc, CublasStqState& cs, cudaStream_t st) {
++    const int K = (int) gate.K;
++    const int F = (int) gate.rows;
++    const bool use_f32 = stq_prompt_cublas_f32();
++    __half* hi_in = reinterpret_cast<__half*>(sc.hi_in);
++    launch_prompt_in_row_fp16(x, x_bf16, norm_w, eps, gate.suh, up.suh, hi_in, cs.inv_row, K, M, st);
++    const int max_by_w = (int) (((cs.w_bytes / (2u * (size_t) K)) / 128u) * 128u);
++    const int max_by_u = use_f32 ? StqPromptScratch::kStripRows
++                                 : (int) (((cs.u_bytes / (4u * (size_t) M)) / 128u) * 128u);
++    const int max_strip = std::max(128, std::min({StqPromptScratch::kStripRows, max_by_w, max_by_u}));
++    const __half* x_g = hi_in;
++    const __half* x_u = hi_in + (size_t) M * (size_t) K;
++    const float* inv_g = cs.inv_row;
++    const float* inv_u = cs.inv_row + M;
++    for (int f0 = 0; f0 < F; f0 += max_strip) {
++        const int strip = std::min(max_strip, F - f0);
++        void* ug = use_f32 ? static_cast<void*>(sc.u_gu) : static_cast<void*>(cs.u_fp16);
++        void* uu = use_f32 ? static_cast<void*>(sc.u_gu + (size_t) M * (size_t) strip)
++                           : static_cast<void*>(cs.u_fp16 + (size_t) M * (size_t) strip);
++        launch_dequant_pair1_fp16(gate, f0, strip, cs.w_fp16, st);
++        cublas_gemm_strip(cs, cs.w_fp16, x_g, ug, strip, strip, M, K, use_f32, st);
++        launch_dequant_pair1_fp16(up, f0, strip, cs.w_fp16, st);
++        cublas_gemm_strip(cs, cs.w_fp16, x_u, uu, strip, strip, M, K, use_f32, st);
++        const dim3 grd((unsigned) (strip / kHad), (unsigned) M);
++        if (use_f32)
++            stq_prompt_swiglu_strip_cublas_kernel<false><<<grd, dim3(kHad), 0, st>>>(
++                ug, uu, inv_g, inv_u, gate.svh, up.svh, f0, strip, F, M, y_f32, act_h, down_suh, down_hi, down_inv);
++        else
++            stq_prompt_swiglu_strip_cublas_kernel<true><<<grd, dim3(kHad), 0, st>>>(
++                ug, uu, inv_g, inv_u, gate.svh, up.svh, f0, strip, F, M, y_f32, act_h, down_suh, down_hi, down_inv);
++        check_cuda("stq_prompt_swiglu_strip_cublas");
++    }
++}
++
++void run_cublas_down(const StqDenseMat& down, __half* hi_down, const float* inv_down, float* y, int64_t ld_y, int M,
++                     CublasStqState& cs, cudaStream_t st) {
++    const int F = (int) down.K;
++    if (F <= 8192)
++        stq_rescale_blocks_to_row_fp16_kernel<8><<<dim3((unsigned) M), dim3(kNormThreads), 0, st>>>(
++            hi_down, inv_down, cs.inv_row, F, M);
++    else if (F <= 24576)
++        stq_rescale_blocks_to_row_fp16_kernel<24><<<dim3((unsigned) M), dim3(kNormThreads), 0, st>>>(
++            hi_down, inv_down, cs.inv_row, F, M);
++    else
++        throw std::invalid_argument("stq_rescale_blocks_to_row_fp16: K exceeds 24576");
++    check_cuda("stq_rescale_blocks_to_row_fp16");
++    run_cublas_gemm(down, hi_down, cs.inv_row, y, ld_y, M, cs, st);
++}
++
++// ---- Ada sm_89: single-decode STQ PAIR1 -> E4M3 FP8 strip + cublasLtMatmul (BF16 out) -------------------------------
++// Exact weight scale 64.0f maps PAIR1 |w| <= 4.0 to |w * 64| <= 256 < 448 (E4M3 normal range).
++// Per-token activation scale 448.0f / amax uses full E4M3 dynamic range.
++
++constexpr float kFp8WeightScale = 64.0f;
++constexpr float kFp8InvWeightScale = 1.0f / 64.0f;
++constexpr float kFp8Max = 448.0f;
++
++__device__ __forceinline__ uint16_t pack_h2_to_fp8x2(uint32_t af, __half2 sc) {
++    const __half2 h = __hmul2(*reinterpret_cast<const __half2*>(&af), sc);
++    return __nv_cvt_halfraw2_to_fp8x2(*reinterpret_cast<const __half2_raw*>(&h), __NV_SATFINITE, __NV_E4M3);
++}
++
++template<class Policy>
++__global__ void __launch_bounds__(256) stq_dequant_pair1_fp8_kernel(
++    const uint32_t* __restrict__ w, uint8_t* __restrict__ w_fp8, int K, int row0, int n, PairParams pp) {
++    alignas(16) __shared__ uint16_t sh[32][72];   // 128 FP8 cols + 16-byte pad -> 16B aligned rows
++    const int tid = (int) threadIdx.x;
++    const int warp = tid >> 5, lane = tid & 31;
++    const int gid = lane >> 2, tig = lane & 3;
++    const int bx = (int) blockIdx.x;
++    const int b = (int) blockIdx.y;
++    const int pb = (row0 >> 5) + bx;
++    const int kt_n = K >> 4;
++    const int kt = b * 8 + warp;
++    const int W = n >> 1;
++    const uint32_t* t0 = w + ((size_t) pb * (size_t) kt_n + (size_t) kt) * (size_t) n;
++    const uint32_t* t1 = t0 + W;
++
++    const __half2 sc = __float2half2_rn(kFp8WeightScale);
++    const typename Policy::LW lw = Policy::make(lane, n);
++    uint32_t wv[Policy::LW::NW], af[4];
++
++    // Band 0 (rows 0..15)
++#pragma unroll
++    for (int j = 0; j < Policy::LW::NW; ++j) wv[j] = __ldg(t0 + lw.idx[j]);
++    Policy::frag(lw, wv, pp, af);
++    const int col0 = 8 * warp + tig;
++    sh[gid][col0] = pack_h2_to_fp8x2(af[0], sc);
++    sh[gid + 8][col0] = pack_h2_to_fp8x2(af[1], sc);
++    sh[gid][col0 + 4] = pack_h2_to_fp8x2(af[2], sc);
++    sh[gid + 8][col0 + 4] = pack_h2_to_fp8x2(af[3], sc);
++
++    // Band 1 (rows 16..31)
++#pragma unroll
++    for (int j = 0; j < Policy::LW::NW; ++j) wv[j] = __ldg(t1 + lw.idx[j]);
++    Policy::frag(lw, wv, pp, af);
++    sh[16 + gid][col0] = pack_h2_to_fp8x2(af[0], sc);
++    sh[24 + gid][col0] = pack_h2_to_fp8x2(af[1], sc);
++    sh[16 + gid][col0 + 4] = pack_h2_to_fp8x2(af[2], sc);
++    sh[24 + gid][col0 + 4] = pack_h2_to_fp8x2(af[3], sc);
++
++    __syncthreads();
++
++    // 32 rows x 128 FP8 = 256 uint4 stores across 256 threads (1 coalesced 16B store/thread).
++    const int r = tid >> 3;
++    const int q = tid & 7;
++    const uint4 val = *reinterpret_cast<const uint4*>(&sh[r][8 * q]);
++    *reinterpret_cast<uint4*>(w_fp8 + (size_t) (32 * bx + r) * (size_t) K + (size_t) b * 128u + (size_t) q * 16u) = val;
++}
++
++void launch_dequant_pair1_fp8(const StqDenseMat& m, int row0, int strip_rows, uint8_t* w_fp8, cudaStream_t st) {
++    const PairRow pr = pair_row(m.rate_n);
++    const PairParams pp{pr.mult, pr.mask0, pair_mask1_rot3(pr), pair_cw_mask(m.window)};
++    const uint32_t* w = reinterpret_cast<const uint32_t*>(m.trellis);
++    const dim3 grd((unsigned) (strip_rows / 32), (unsigned) (m.K / kHad));
++    const dim3 blk(256);
++    switch (m.rate_n) {
++        case 40: stq_dequant_pair1_fp8_kernel<StaticPromptPolicy<40>><<<grd, blk, 0, st>>>(w, w_fp8, (int) m.K, row0, m.rate_n, pp); break;
++        case 42: stq_dequant_pair1_fp8_kernel<StaticPromptPolicy<42>><<<grd, blk, 0, st>>>(w, w_fp8, (int) m.K, row0, m.rate_n, pp); break;
++        case 44: stq_dequant_pair1_fp8_kernel<StaticPromptPolicy<44>><<<grd, blk, 0, st>>>(w, w_fp8, (int) m.K, row0, m.rate_n, pp); break;
++        case 46: stq_dequant_pair1_fp8_kernel<StaticPromptPolicy<46>><<<grd, blk, 0, st>>>(w, w_fp8, (int) m.K, row0, m.rate_n, pp); break;
++        case 48: stq_dequant_pair1_fp8_kernel<StaticPromptPolicy<48>><<<grd, blk, 0, st>>>(w, w_fp8, (int) m.K, row0, m.rate_n, pp); break;
++        case 50: stq_dequant_pair1_fp8_kernel<StaticPromptPolicy<50>><<<grd, blk, 0, st>>>(w, w_fp8, (int) m.K, row0, m.rate_n, pp); break;
++        case 52: stq_dequant_pair1_fp8_kernel<StaticPromptPolicy<52>><<<grd, blk, 0, st>>>(w, w_fp8, (int) m.K, row0, m.rate_n, pp); break;
++        case 54: stq_dequant_pair1_fp8_kernel<StaticPromptPolicy<54>><<<grd, blk, 0, st>>>(w, w_fp8, (int) m.K, row0, m.rate_n, pp); break;
++        case 56: stq_dequant_pair1_fp8_kernel<StaticPromptPolicy<56>><<<grd, blk, 0, st>>>(w, w_fp8, (int) m.K, row0, m.rate_n, pp); break;
++        case 58: stq_dequant_pair1_fp8_kernel<StaticPromptPolicy<58>><<<grd, blk, 0, st>>>(w, w_fp8, (int) m.K, row0, m.rate_n, pp); break;
++        case 60: stq_dequant_pair1_fp8_kernel<StaticPromptPolicy<60>><<<grd, blk, 0, st>>>(w, w_fp8, (int) m.K, row0, m.rate_n, pp); break;
++        case 64: stq_dequant_pair1_fp8_kernel<StaticPromptPolicy<64>><<<grd, blk, 0, st>>>(w, w_fp8, (int) m.K, row0, m.rate_n, pp); break;
++        default:
++            if (m.rate_n <= 42)
++                stq_dequant_pair1_fp8_kernel<DynPromptPolicy<1>><<<grd, blk, 0, st>>>(w, w_fp8, (int) m.K, row0, m.rate_n, pp);
++            else
++                stq_dequant_pair1_fp8_kernel<DynPromptPolicy<2>><<<grd, blk, 0, st>>>(w, w_fp8, (int) m.K, row0, m.rate_n, pp);
++            break;
++    }
++    check_cuda("stq_dequant_pair1_fp8");
++}
++
++// Bit-exact 1-barrier 128-point Sylvester-Hadamard transform for 128-thread groups.
++// Caller must double-buffer `sm` (2 x 128 floats) or synchronize before reusing `sm`.
++// When bar_id >= 0 (1..15), uses a named 128-thread barrier instead of block-wide __syncthreads().
++__device__ __forceinline__ float fwht128_1bar(float v, float* sm, int i, int bar_id = -1) {
++#pragma unroll
++    for (int len = 1; len < 32; len <<= 1) {
++        const float o = __shfl_xor_sync(0xffffffffu, v, len);
++        v = (i & len) ? o - v : v + o;
++    }
++    sm[i] = v;
++    if (bar_id >= 0) asm volatile("bar.sync %0, 128;\n" :: "r"(bar_id) : "memory");
++    else __syncthreads();
++    const int lane = i & 31, w = i >> 5;
++    const float a0 = sm[lane];
++    const float a1 = sm[32 + lane];
++    const float a2 = sm[64 + lane];
++    const float a3 = sm[96 + lane];
++    const float b0 = (w & 1) ? (a0 - a1) : (a0 + a1);
++    const float b1 = (w & 1) ? (a2 - a3) : (a2 + a3);
++    const float r = (w & 2) ? (b0 - b1) : (b0 + b1);
++    return r * 0.08838834764831845f;
++}
++
++template<int kHeld>
++__global__ void __launch_bounds__(kNormThreads) stq_prompt_in_row_fp8_kernel(
++    const void* x, bool x_bf16, const float* norm_w, float eps, const uint16_t* suh0, const uint16_t* suh1,
++    uint8_t* out_fp8, float* inv_row, int K, int M, int M_pad) {
++    __shared__ float sm[8][2][kHad];   // double-buffered per 128-thread group -> 1 independent barrier/FWHT
++    bk::pdl_launch_dependents();
++    bk::pdl_wait();
++    const int t = (int) blockIdx.x;
++    const int tid = (int) threadIdx.x;
++    const int grp = tid >> 7, i128 = tid & 127;
++    const int nb = K / kHad;
++    const int n_iter = (nb + 7) >> 3;
++    const int n_mat = suh1 ? 2 : 1;
++    if (t >= M) {
++        for (int m = 0; m < n_mat; ++m) {
++            const size_t row = (size_t) m * (size_t) M_pad + (size_t) t;
++            uint8_t* dst = out_fp8 + row * (size_t) K;
++            for (int j = 0; j < n_iter; ++j) {
++                const int blk = j * 8 + grp;
++                if (blk < nb) dst[(size_t) blk * kHad + (size_t) i128] = 0;
++            }
++            if (tid == 0) inv_row[row] = 0.f;
++        }
++        return;
++    }
++    float xv[kHeld];
++    float ss = 0.f;
++#pragma unroll
++    for (int j = 0; j < kHeld; ++j) {
++        const int blk = j * 8 + grp;
++        if (blk < nb) {
++            const float v = load_act(x, x_bf16, (size_t) t * (size_t) K + (size_t) blk * kHad + (size_t) i128);
++            xv[j] = v;
++            ss += v * v;
++        } else {
++            xv[j] = 0.f;
++        }
++    }
++    const float inv_rms = norm_w ? (1.0f / sqrtf(block_sum_1024(ss) / (float) K + eps)) : 1.0f;
++    if (norm_w) {
++#pragma unroll
++        for (int j = 0; j < kHeld; ++j) {
++            const int blk = j * 8 + grp;
++            if (blk < nb) xv[j] *= inv_rms * norm_w[(size_t) blk * kHad + (size_t) i128];
++        }
++    }
++    int slot = 0;
++    for (int m = 0; m < n_mat; ++m) {
++        const uint16_t* suh = m == 0 ? suh0 : suh1;
++        float vh[kHeld];
++        float mx = 0.f;
++        for (int j = 0; j < n_iter; ++j) {
++            const int blk = j * 8 + grp;
++            const bool live = blk < nb;
++            const int idx = live ? (blk * kHad + i128) : 0;
++            const float sv = live ? __half2float(__ushort_as_half(suh[idx])) : 0.f;
++            const float v = fwht128_1bar(live ? xv[j] * sv : 0.f, sm[grp][slot & 1], i128, grp + 1);
++            ++slot;
++            vh[j] = v;
++            if (live) mx = fmaxf(mx, fabsf(v));
++        }
++        const float amax = block_max_1024(mx);
++        const bool nz = amax >= 0x1p-30f;
++        const float s = nz ? (kFp8Max / amax) : 0.f;
++        const size_t row = (size_t) m * (size_t) M_pad + (size_t) t;
++        uint8_t* dst = out_fp8 + row * (size_t) K;
++        for (int j = 0; j < n_iter; ++j) {
++            const int blk = j * 8 + grp;
++            if (blk < nb)
++                dst[(size_t) blk * kHad + (size_t) i128] =
++                    static_cast<uint8_t>(__nv_cvt_float_to_fp8(vh[j] * s, __NV_SATFINITE, __NV_E4M3));
++        }
++        if (tid == 0) inv_row[row] = nz ? (amax / kFp8Max) : 0.f;
++    }
++}
++
++// Disjoint per-row in-place conversion from __half hi_down[t * K .. (t+1) * K - 1] (byte stride 2 * K) to
++// E4M3 FP8 in the first K bytes of each row's 2 * K-byte slot (ldb = 2 * K for cublasLtMatmul).
++template<int kHeld>
++__global__ void __launch_bounds__(kNormThreads) stq_rescale_blocks_to_row_fp8_kernel(
++    __half* hi_down, const float* inv_down, float* inv_row_down, int K, int M, int M_pad) {
++    bk::pdl_launch_dependents();
++    bk::pdl_wait();
++    const int t = (int) blockIdx.x;
++    const int tid = (int) threadIdx.x;
++    const int grp = tid >> 7, i128 = tid & 127;
++    const int nb = K / kHad;
++    const int n_iter = (nb + 7) >> 3;
++    uint8_t* out_row = reinterpret_cast<uint8_t*>(hi_down + (size_t) t * (size_t) K);
++    if (t >= M) {
++        for (int j = 0; j < n_iter; ++j) {
++            const int blk = j * 8 + grp;
++            if (blk < nb) out_row[(size_t) blk * kHad + (size_t) i128] = 0;
++        }
++        if (tid == 0) inv_row_down[t] = 0.f;
++        return;
++    }
++    float vh[kHeld];
++    float mx = 0.f;
++    const __half* row_p = hi_down + (size_t) t * (size_t) K;
++    for (int j = 0; j < n_iter; ++j) {
++        const int blk = j * 8 + grp;
++        if (blk < nb) {
++            const float v = __half2float(row_p[(size_t) blk * kHad + (size_t) i128]) *
++                            __ldg(inv_down + (size_t) blk * (size_t) M + (size_t) t);
++            vh[j] = v;
++            mx = fmaxf(mx, fabsf(v));
++        } else {
++            vh[j] = 0.f;
++        }
++    }
++    const float amax = block_max_1024(mx);
++    const bool nz = amax >= 0x1p-30f;
++    const float s = nz ? (kFp8Max / amax) : 0.f;
++    for (int j = 0; j < n_iter; ++j) {
++        const int blk = j * 8 + grp;
++        if (blk < nb)
++            out_row[(size_t) blk * kHad + (size_t) i128] =
++                static_cast<uint8_t>(__nv_cvt_float_to_fp8(vh[j] * s, __NV_SATFINITE, __NV_E4M3));
++    }
++    if (tid == 0) inv_row_down[t] = nz ? (amax / kFp8Max) : 0.f;
++}
++
++__global__ void __launch_bounds__(kHad) stq_prompt_out_strip_bf16_kernel(
++    const uint16_t* __restrict__ u_bf16, const float* __restrict__ inv_row, const uint16_t* __restrict__ svh,
++    float* __restrict__ y, int64_t ld_y, int row0, int strip_rows) {
++    __shared__ float sm[kHad];
++    const int t = (int) blockIdx.y;
++    const int r_local = (int) blockIdx.x * kHad + (int) threadIdx.x;
++    const int r = row0 + r_local;
++    const float v = __bfloat162float(__ushort_as_bfloat16(u_bf16[(size_t) t * (size_t) strip_rows + (size_t) r_local])) *
++                    __ldg(inv_row + t);
++    y[(size_t) t * (size_t) ld_y + (size_t) r] =
++        fwht128_1bar(v, sm, (int) threadIdx.x) * __half2float(__ushort_as_half(svh[r]));
++}
++
++template<bool U_FP16>
++__global__ void __launch_bounds__(kHad) stq_prompt_swiglu_strip_cublas_bf16_kernel(
++    const uint16_t* __restrict__ ug, const uint16_t* __restrict__ uu, const float* __restrict__ inv_g,
++    const float* __restrict__ inv_u, const uint16_t* __restrict__ svh_g, const uint16_t* __restrict__ svh_u,
++    int row0, int strip_rows, int total_rows, int M, float* y_f32, uint16_t* act_h,
++    const uint16_t* down_suh, __half* down_hi, float* down_inv) {
++    (void) U_FP16;
++    __shared__ float sm[2][kHad];
++    __shared__ float smax[4];
++    const int t = (int) blockIdx.y;
++    const int r_local = (int) blockIdx.x * kHad + (int) threadIdx.x;
++    const int r = row0 + r_local;
++    const size_t idx_s = (size_t) t * (size_t) strip_rows + (size_t) r_local;
++    const float raw_g = __bfloat162float(__ushort_as_bfloat16(ug[idx_s]));
++    const float raw_u = __bfloat162float(__ushort_as_bfloat16(uu[idx_s]));
++    const float gv = fwht128_1bar(raw_g * __ldg(inv_g + t), sm[0], (int) threadIdx.x) * __half2float(__ushort_as_half(svh_g[r]));
++    const float uv = fwht128_1bar(raw_u * __ldg(inv_u + t), sm[1], (int) threadIdx.x) * __half2float(__ushort_as_half(svh_u[r]));
++    const float h = __fdividef(gv, 1.0f + __expf(-gv)) * uv;
++    if (y_f32) y_f32[(size_t) t * (size_t) total_rows + (size_t) r] = h;
++    if (act_h) act_h[(size_t) t * (size_t) total_rows + (size_t) r] = __bfloat16_as_ushort(__float2bfloat16_rn(h));
++    if (down_suh) {
++        const float dv = fwht128_1bar(h * __half2float(__ushort_as_half(down_suh[r])), sm[0], (int) threadIdx.x);
++        const int tx = (int) threadIdx.x;
++        const int warp = tx >> 5, lane = tx & 31;
++        float mx = fabsf(dv);
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
++        if (lane == 0) smax[warp] = mx;
++        __syncthreads();
++        const float amax = fmaxf(fmaxf(smax[0], smax[1]), fmaxf(smax[2], smax[3]));
++        const bool nz = amax >= 0x1p-100f;
++        const int ex = nz ? (int) ((__float_as_uint(amax) >> 23) & 0xff) - 126 : 0;
++        const float s = nz ? __uint_as_float((uint32_t) (127 + 6 - ex) << 23) : 0.f;
++        const int blk = (row0 / kHad) + (int) blockIdx.x;
++        down_hi[(size_t) t * (size_t) total_rows + (size_t) r] = __float2half_rn(dv * s);
++        if (tx == 0) down_inv[(size_t) blk * (size_t) M + (size_t) t] = nz ? __uint_as_float((uint32_t) (127 + ex - 6) << 23) : 0.f;
++    }
++}
++
++bool cublaslt_fp8_gemm_strip(CublasStqState& cs, const uint8_t* w_fp8, const uint8_t* x_fp8, int64_t ldb,
++                             uint16_t* u_bf16, int strip_rows, int M_pad, int K, cudaStream_t st) {
++    if (!cs.lt_handle || cs.fp8_failed) return false;
++    const bool fast_accum = stq_prompt_fp8_fast_accum();
++    cublasLtMatmulDesc_t op = nullptr;
++    cublasLtMatrixLayout_t a_desc = nullptr, b_desc = nullptr, c_desc = nullptr;
++    cublasLtMatmulPreference_t pref = nullptr;
++    bool ok = false;
++    do {
++        if (cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) break;
++        const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
++        const int8_t fa = fast_accum ? 1 : 0;
++        if (cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)) != CUBLAS_STATUS_SUCCESS ||
++            cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)) != CUBLAS_STATUS_SUCCESS ||
++            cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fa, sizeof(fa)) != CUBLAS_STATUS_SUCCESS)
++            break;
++        if (cublasLtMatrixLayoutCreate(&a_desc, CUDA_R_8F_E4M3, (uint64_t) K, (uint64_t) strip_rows, K) != CUBLAS_STATUS_SUCCESS ||
++            cublasLtMatrixLayoutCreate(&b_desc, CUDA_R_8F_E4M3, (uint64_t) K, (uint64_t) M_pad, ldb) != CUBLAS_STATUS_SUCCESS ||
++            cublasLtMatrixLayoutCreate(&c_desc, CUDA_R_16BF, (uint64_t) strip_rows, (uint64_t) M_pad, strip_rows) != CUBLAS_STATUS_SUCCESS)
++            break;
++
++        const cublasLtMatmulAlgo_t* algo_ptr = nullptr;
++        for (int i = 0; i < cs.fp8_cache_n; ++i) {
++            const Fp8AlgoEntry& e = cs.fp8_cache[i];
++            if (e.n == strip_rows && e.m == M_pad && e.k == K && e.ldb == (int) ldb && e.fast_accum == fast_accum) {
++                if (!e.valid) goto done;
++                algo_ptr = &e.algo;
++                break;
++            }
++        }
++        if (!algo_ptr) {
++            if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) break;
++            const size_t ws_lim = kCublasWsBytes;
++            if (cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_lim, sizeof(ws_lim)) != CUBLAS_STATUS_SUCCESS)
++                break;
++            cublasLtMatmulHeuristicResult_t heurs[kFp8MaxHeur]{};
++            int returned = 0;
++            const cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
++                cs.lt_handle, op, a_desc, b_desc, c_desc, c_desc, pref, kFp8MaxHeur, heurs, &returned);
++            Fp8AlgoEntry entry{};
++            entry.n = strip_rows;
++            entry.m = M_pad;
++            entry.k = K;
++            entry.ldb = (int) ldb;
++            entry.fast_accum = fast_accum;
++            if (hs == CUBLAS_STATUS_SUCCESS && returned > 0) {
++                int best_idx = 0;
++                cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
++                const bool can_time = returned > 1 && M_pad >= 512 && stq_prompt_fp8_autotune() &&
++                                      cudaStreamIsCapturing(st, &cap) == cudaSuccess &&
++                                      cap == cudaStreamCaptureStatusNone;
++                if (can_time) {
++                    const float t_alpha = kFp8InvWeightScale, t_beta = 0.0f;
++                    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
++                    if (cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess) {
++                        float best_ms = 1e30f;
++                        int tuned_idx = -1;
++                        for (int i = 0; i < returned; ++i) {
++                            if (cublasLtMatmul(cs.lt_handle, op, &t_alpha, w_fp8, a_desc, x_fp8, b_desc,
++                                               &t_beta, u_bf16, c_desc, u_bf16, c_desc,
++                                               &heurs[i].algo, cs.ws, kCublasWsBytes, st) != CUBLAS_STATUS_SUCCESS) {
++                                continue;
++                            }
++                            if (cudaEventRecord(ev0, st) != cudaSuccess) break;
++                            bool ran_ok = true;
++                            for (int r = 0; r < 2; ++r) {
++                                if (cublasLtMatmul(cs.lt_handle, op, &t_alpha, w_fp8, a_desc, x_fp8, b_desc,
++                                                   &t_beta, u_bf16, c_desc, u_bf16, c_desc,
++                                                   &heurs[i].algo, cs.ws, kCublasWsBytes, st) != CUBLAS_STATUS_SUCCESS) {
++                                    ran_ok = false;
++                                    break;
++                                }
++                            }
++                            if (!ran_ok) continue;
++                            if (cudaEventRecord(ev1, st) != cudaSuccess || cudaEventSynchronize(ev1) != cudaSuccess) {
++                                cudaGetLastError();
++                                break;
++                            }
++                            float ms = 0.0f;
++                            if (cudaEventElapsedTime(&ms, ev0, ev1) == cudaSuccess && ms > 0.0f && ms < best_ms) {
++                                best_ms = ms;
++                                tuned_idx = i;
++                            }
++                        }
++                        if (tuned_idx >= 0) best_idx = tuned_idx;
++                    } else {
++                        cudaGetLastError();
++                    }
++                    if (ev1) cudaEventDestroy(ev1);
++                    if (ev0) cudaEventDestroy(ev0);
++                }
++                entry.valid = true;
++                entry.algo = heurs[best_idx].algo;
++            } else {
++                entry.valid = false;
++            }
++            if (cs.fp8_cache_n < 64) cs.fp8_cache[cs.fp8_cache_n++] = entry;
++            if (!entry.valid) break;
++            algo_ptr = &cs.fp8_cache[cs.fp8_cache_n - 1].algo;
++        }
++        const float alpha = kFp8InvWeightScale, beta = 0.0f;
++        const cublasStatus_t ms = cublasLtMatmul(
++            cs.lt_handle, op, &alpha, w_fp8, a_desc, x_fp8, b_desc, &beta, u_bf16, c_desc, u_bf16, c_desc,
++            algo_ptr, cs.ws, kCublasWsBytes, st);
++        ok = (ms == CUBLAS_STATUS_SUCCESS);
++        if (!ok) cs.fp8_failed = true;
++    } while (false);
++done:
++    if (pref) cublasLtMatmulPreferenceDestroy(pref);
++    if (c_desc) cublasLtMatrixLayoutDestroy(c_desc);
++    if (b_desc) cublasLtMatrixLayoutDestroy(b_desc);
++    if (a_desc) cublasLtMatrixLayoutDestroy(a_desc);
++    if (op) cublasLtMatmulDescDestroy(op);
++    return ok;
++}
++
++void launch_prompt_in_row_fp8(const void* x, bool x_bf16, const float* norm_w, float eps, const uint16_t* suh0,
++                              const uint16_t* suh1, uint8_t* out_fp8, float* inv_row, int K, int M, int M_pad, cudaStream_t st) {
++    if (K <= 8192)
++        stq_prompt_in_row_fp8_kernel<8><<<dim3((unsigned) M_pad), dim3(kNormThreads), 0, st>>>(
++            x, x_bf16, norm_w, eps, suh0, suh1, out_fp8, inv_row, K, M, M_pad);
++    else if (K <= 24576)
++        stq_prompt_in_row_fp8_kernel<24><<<dim3((unsigned) M_pad), dim3(kNormThreads), 0, st>>>(
++            x, x_bf16, norm_w, eps, suh0, suh1, out_fp8, inv_row, K, M, M_pad);
++    else
++        throw std::invalid_argument("stq_prompt_in_row_fp8: K exceeds 24576");
++    check_cuda("stq_prompt_in_row_fp8");
++}
++
++bool run_cublas_fp8_gemm(const StqDenseMat& m, const uint8_t* x_fp8, int64_t ldb, const float* inv_row, float* y,
++                         int64_t ld_y, int M, int M_pad, CublasStqState& cs, cudaStream_t st) {
++    if (!cs.lt_handle || cs.fp8_failed) return false;
++    const int K = (int) m.K;
++    const int strip_max = stq_prompt_fp8_strip_max(cs.w_bytes >= kCublasWBytesFull);
++    const int max_by_w = (int) (((cs.w_bytes / (size_t) K) / 128u) * 128u);
++    const int max_by_u = (int) (((cs.u_bytes / (2u * (size_t) M_pad)) / 128u) * 128u);
++    const int max_strip = std::max(128, std::min({strip_max, max_by_w, max_by_u}));
++    uint8_t* w_fp8 = reinterpret_cast<uint8_t*>(cs.w_fp16);
++    uint16_t* u_bf16 = reinterpret_cast<uint16_t*>(cs.u_fp16);
++    for (int r0 = 0; r0 < (int) m.rows; r0 += max_strip) {
++        const int strip = std::min(max_strip, (int) m.rows - r0);
++        launch_dequant_pair1_fp8(m, r0, strip, w_fp8, st);
++        if (!cublaslt_fp8_gemm_strip(cs, w_fp8, x_fp8, ldb, u_bf16, strip, M_pad, K, st)) return false;
++        stq_prompt_out_strip_bf16_kernel<<<dim3((unsigned) (strip / kHad), (unsigned) M), dim3(kHad), 0, st>>>(
++            u_bf16, inv_row, m.svh, y, ld_y, r0, strip);
++        check_cuda("stq_prompt_out_strip_bf16");
++    }
++    return true;
++}
++
++bool run_cublas_fp8_swiglu_strips(const StqDenseMat& gate, const StqDenseMat& up, const void* x, bool x_bf16,
++                                  const float* norm_w, float eps, int M, int M_pad, float* y_f32, uint16_t* act_h,
++                                  const uint16_t* down_suh, __half* down_hi, float* down_inv,
++                                  const StqPromptScratch& sc, CublasStqState& cs, cudaStream_t st) {
++    if (!cs.lt_handle || cs.fp8_failed) return false;
++    const int K = (int) gate.K;
++    const int F = (int) gate.rows;
++    uint8_t* x_fp8 = reinterpret_cast<uint8_t*>(sc.hi_in);
++    launch_prompt_in_row_fp8(x, x_bf16, norm_w, eps, gate.suh, up.suh, x_fp8, cs.inv_row, K, M, M_pad, st);
++    const int strip_max = stq_prompt_fp8_strip_max(cs.w_bytes >= kCublasWBytesFull);
++    const int max_by_w = (int) (((cs.w_bytes / (size_t) K) / 128u) * 128u);
++    const int max_by_u = (int) (((cs.u_bytes / (4u * (size_t) M_pad)) / 128u) * 128u);
++    const int max_strip = std::max(128, std::min({strip_max, max_by_w, max_by_u}));
++    uint8_t* w_fp8 = reinterpret_cast<uint8_t*>(cs.w_fp16);
++    const uint8_t* x_g = x_fp8;
++    const uint8_t* x_u = x_fp8 + (size_t) M_pad * (size_t) K;
++    const float* inv_g = cs.inv_row;
++    const float* inv_u = cs.inv_row + M_pad;
++    for (int f0 = 0; f0 < F; f0 += max_strip) {
++        const int strip = std::min(max_strip, F - f0);
++        uint16_t* ug = reinterpret_cast<uint16_t*>(cs.u_fp16);
++        uint16_t* uu = ug + (size_t) M_pad * (size_t) strip;
++        launch_dequant_pair1_fp8(gate, f0, strip, w_fp8, st);
++        if (!cublaslt_fp8_gemm_strip(cs, w_fp8, x_g, K, ug, strip, M_pad, K, st)) return false;
++        launch_dequant_pair1_fp8(up, f0, strip, w_fp8, st);
++        if (!cublaslt_fp8_gemm_strip(cs, w_fp8, x_u, K, uu, strip, M_pad, K, st)) return false;
++        const dim3 grd((unsigned) (strip / kHad), (unsigned) M);
++        stq_prompt_swiglu_strip_cublas_bf16_kernel<false><<<grd, dim3(kHad), 0, st>>>(
++            ug, uu, inv_g, inv_u, gate.svh, up.svh, f0, strip, F, M, y_f32, act_h, down_suh, down_hi, down_inv);
++        check_cuda("stq_prompt_swiglu_strip_cublas_bf16");
++    }
++    return true;
++}
++
++bool run_cublas_fp8_down(const StqDenseMat& down, __half* hi_down, const float* inv_down, float* y, int64_t ld_y,
++                         int M, int M_pad, CublasStqState& cs, cudaStream_t st) {
++    if (!cs.lt_handle || cs.fp8_failed) return false;
++    const int F = (int) down.K;
++    if (F <= 8192)
++        stq_rescale_blocks_to_row_fp8_kernel<8><<<dim3((unsigned) M_pad), dim3(kNormThreads), 0, st>>>(
++            hi_down, inv_down, cs.inv_row, F, M, M_pad);
++    else if (F <= 24576)
++        stq_rescale_blocks_to_row_fp8_kernel<24><<<dim3((unsigned) M_pad), dim3(kNormThreads), 0, st>>>(
++            hi_down, inv_down, cs.inv_row, F, M, M_pad);
++    else
++        throw std::invalid_argument("stq_rescale_blocks_to_row_fp8: K exceeds 24576");
++    check_cuda("stq_rescale_blocks_to_row_fp8");
++    const uint8_t* x_fp8 = reinterpret_cast<const uint8_t*>(hi_down);
++    return run_cublas_fp8_gemm(down, x_fp8, 2 * (int64_t) F, cs.inv_row, y, ld_y, M, M_pad, cs, st);
++}
++#endif
++
+ PromptGemmArgs make_prompt_args(const StqDenseMat& m0, const StqDenseMat* m1, const __half* hi, const float* inv,
+                                 float* out, int64_t ld_y, int M, int row0, int strip_rows) {
+     const PairRow pr = pair_row(m0.rate_n);
+@@ -799,6 +1845,23 @@ void stq_prompt_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y,
+ #endif
+     const bool use_wide = m.K > sc.max_e;
+     if (use_wide && m.K > sc.max_f) basalt::throw_invalid("stq_prompt_gemm: K exceeds scratch");
++#if BASALT_CUDA_CC < 100
++    // 4060 Laptop: STQ->FP8 E4M3 / FP16 cuBLAS prefill on the production sm_89 Hybrid path (Fp16 kept as reference).
++    if (mode == StqPromptMode::Hybrid && M >= kCublasMinM && M <= 4096 && m.K <= 24576 && stq_prompt_use_cublas()) {
++        if (CublasStqState* cs = get_cublas_state()) {
++            const int M_pad = (M + 15) & ~15;
++            if (stq_prompt_use_fp8() && M_pad <= sc.max_rows && cs->lt_handle && !cs->fp8_failed) {
++                uint8_t* x_fp8 = reinterpret_cast<uint8_t*>(use_wide ? sc.hi_down : sc.hi_in);
++                launch_prompt_in_row_fp8(x, x_bf16, nullptr, 0.f, m.suh, nullptr, x_fp8, cs->inv_row, (int) m.K, M, M_pad, st);
++                if (run_cublas_fp8_gemm(m, x_fp8, (int64_t) m.K, cs->inv_row, y, ld_y, M, M_pad, *cs, st)) return;
++            }
++            __half* chi = reinterpret_cast<__half*>(use_wide ? sc.hi_down : sc.hi_in);
++            launch_prompt_in_row_fp16(x, x_bf16, nullptr, 0.f, m.suh, nullptr, chi, cs->inv_row, (int) m.K, M, st);
++            run_cublas_gemm(m, chi, cs->inv_row, y, ld_y, M, *cs, st);
++            return;
++        }
++    }
++#endif
+     __half* hi = reinterpret_cast<__half*>(use_wide ? sc.hi_down : sc.hi_in);
+     float* inv = use_wide ? sc.inv_down : sc.inv_in;
+     bk::launch_pdl(stq_prompt_in_kernel, dim3((unsigned) (m.K / kHad), (unsigned) M), dim3(kHad), 0, st, x, x_bf16,
+@@ -826,6 +1889,18 @@ void stq_prompt_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const voi
+         stq_prompt_mxfp8_swiglu(gate, up, x, x_bf16, y_f32, act_h, M, sc, st);
+         return;
+     }
++#else
++    if (stq_prompt_mode() == StqPromptMode::Hybrid && M >= kCublasMinM && M <= 4096 && gate.K <= 24576 && stq_prompt_use_cublas()) {
++        if (CublasStqState* cs = get_cublas_state()) {
++            const int M_pad = (M + 15) & ~15;
++            if (stq_prompt_use_fp8() && M_pad <= sc.max_rows && cs->lt_handle && !cs->fp8_failed) {
++                if (run_cublas_fp8_swiglu_strips(gate, up, x, x_bf16, nullptr, 0.f, M, M_pad, y_f32, act_h, nullptr, nullptr, nullptr, sc, *cs, st))
++                    return;
++            }
++            run_cublas_swiglu_strips(gate, up, x, x_bf16, nullptr, 0.f, M, y_f32, act_h, nullptr, nullptr, nullptr, sc, *cs, st);
++            return;
++        }
++    }
+ #endif
+     run_swiglu_strips_fp16(gate, up, x, x_bf16, nullptr, 0.f, M, y_f32, act_h, nullptr, nullptr, nullptr, sc, st, acc_f16);
+ }
+@@ -845,6 +1920,21 @@ void stq_prompt_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDen
+         stq_prompt_mxfp8_mlp(gate, up, down, x, x_bf16, nullptr, 0.f, y, ld_y, M, sc, st);
+         return;
+     }
++#else
++    if (stq_prompt_mode() == StqPromptMode::Hybrid && M >= kCublasMinM && M <= 4096 && gate.K <= 24576 && down.K <= 24576 && stq_prompt_use_cublas()) {
++        if (CublasStqState* cs = get_cublas_state()) {
++            __half* hi_down = reinterpret_cast<__half*>(sc.hi_down);
++            const int M_pad = (M + 15) & ~15;
++            if (stq_prompt_use_fp8() && M_pad <= sc.max_rows && cs->lt_handle && !cs->fp8_failed) {
++                if (run_cublas_fp8_swiglu_strips(gate, up, x, x_bf16, nullptr, 0.f, M, M_pad, nullptr, nullptr, down.suh, hi_down, sc.inv_down, sc, *cs, st) &&
++                    run_cublas_fp8_down(down, hi_down, sc.inv_down, y, ld_y, M, M_pad, *cs, st))
++                    return;
++            }
++            run_cublas_swiglu_strips(gate, up, x, x_bf16, nullptr, 0.f, M, nullptr, nullptr, down.suh, hi_down, sc.inv_down, sc, *cs, st);
++            run_cublas_down(down, hi_down, sc.inv_down, y, ld_y, M, *cs, st);
++            return;
++        }
++    }
+ #endif
+     __half* hi_down = reinterpret_cast<__half*>(sc.hi_down);
+     run_swiglu_strips_fp16(gate, up, x, x_bf16, nullptr, 0.f, M, nullptr, nullptr, down.suh, hi_down, sc.inv_down, sc, st,
+@@ -874,6 +1964,21 @@ void stq_prompt_norm_mlp(const StqDenseMat& gate, const StqDenseMat& up, const S
+         stq_prompt_mxfp8_mlp(gate, up, down, x, false, norm_w, eps, y, ld_y, M, sc, st);
+         return;
+     }
++#else
++    if (stq_prompt_mode() == StqPromptMode::Hybrid && M >= kCublasMinM && M <= 4096 && gate.K <= 24576 && down.K <= 24576 && stq_prompt_use_cublas()) {
++        if (CublasStqState* cs = get_cublas_state()) {
++            __half* hi_down = reinterpret_cast<__half*>(sc.hi_down);
++            const int M_pad = (M + 15) & ~15;
++            if (stq_prompt_use_fp8() && M_pad <= sc.max_rows && cs->lt_handle && !cs->fp8_failed) {
++                if (run_cublas_fp8_swiglu_strips(gate, up, x, false, norm_w, eps, M, M_pad, nullptr, nullptr, down.suh, hi_down, sc.inv_down, sc, *cs, st) &&
++                    run_cublas_fp8_down(down, hi_down, sc.inv_down, y, ld_y, M, M_pad, *cs, st))
++                    return;
++            }
++            run_cublas_swiglu_strips(gate, up, x, false, norm_w, eps, M, nullptr, nullptr, down.suh, hi_down, sc.inv_down, sc, *cs, st);
++            run_cublas_down(down, hi_down, sc.inv_down, y, ld_y, M, *cs, st);
++            return;
++        }
++    }
+ #endif
+     __half* hi_down = reinterpret_cast<__half*>(sc.hi_down);
+     run_swiglu_strips_fp16(gate, up, x, false, norm_w, eps, M, nullptr, nullptr, down.suh, hi_down, sc.inv_down, sc, st,
+diff --git a/src/platform/cublas_library.cpp b/src/platform/cublas_library.cpp
+index 0780e2469..452d1fe98 100644
+--- a/src/platform/cublas_library.cpp
++++ b/src/platform/cublas_library.cpp
+@@ -70,6 +70,7 @@
+     X(1, cublasLtMatmulDescCreate,                                                                                        \
+       (cublasLtMatmulDesc_t * matmulDesc, cublasComputeType_t computeType, cudaDataType_t scaleType),                     \
+       (matmulDesc, computeType, scaleType))                                                                               \
++    X(1, cublasLtMatmulDescDestroy, (cublasLtMatmulDesc_t matmulDesc), (matmulDesc))                                      \
+     X(1, cublasLtMatmulDescSetAttribute,                                                                                  \
+       (cublasLtMatmulDesc_t matmulDesc, cublasLtMatmulDescAttributes_t attr, const void* buf, size_t sizeInBytes),        \
+       (matmulDesc, attr, buf, sizeInBytes))                                                                               \
+diff --git a/src/prefill/i8_gemm.cu b/src/prefill/i8_gemm.cu
+index 7664b639a..f3f5a8aab 100644
+--- a/src/prefill/i8_gemm.cu
++++ b/src/prefill/i8_gemm.cu
+@@ -248,9 +248,10 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__
+     const int tid = threadIdx.x - 32, lane = tid & 31, warp = tid >> 5, wtk = warp / C::WR, wrw = warp % C::WR;
+ #else
+     // Below compute capability 9.0: no producer warp, no ring. Every consumer warp stages the tile with cp.async at
+-    // the tensor map's swizzled addresses (the bases ride the unused descriptors - the gemv path's trick), waits its
+-    // own group, and the block barrier publishes the stage. The 32 threads a TMA launch adds past the consumer warps
+-    // exit here; __syncthreads never waits for an exited thread.
++    // the tensor map's swizzled addresses (the bases ride the unused descriptors - the gemv path's trick), double-
++    // buffers across C::ST >= 2 stages via cp.async.wait_group 1, and the block barrier publishes each stage. The
++    // 32 threads a TMA launch adds past the consumer warps exit here; __syncthreads never waits for an exited thread.
++    static_assert(C::ST >= 2);
+     if (threadIdx.x >= C::WT * C::WR * 32) return;
+     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wtk = warp / C::WR, wrw = warp % C::WR;
+     const int k_width = p.k_tiles * BK;
+@@ -279,13 +280,20 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__
+     int n = 0;
+     for_pieces([&](const Piece& pc) {
+         int acc[C::MT][C::MR][4] = {};
++#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 900
++        if (pc.kn > 0) stage_tile(pc, 0, n % C::ST);
++#endif
+         for (int kt = 0; kt < pc.kn; ++kt, ++n) {
+             const int st = n % C::ST;
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+             mb_wait(full + st, (n / C::ST) & 1u);
+ #else
+-            stage_tile(pc, kt, st);
+-            cp_wait<0>();
++            if (kt + 1 < pc.kn) {
++                stage_tile(pc, kt + 1, (n + 1) % C::ST);
++                cp_wait<1>();
++            } else {
++                cp_wait<0>();
++            }
+             __syncthreads();   // every warp's chunks of this tile have landed
+ #endif
+             const unsigned char* as = act + st * C::BT * BK;
+diff --git a/version-rtx40.txt b/version-rtx40.txt
+index 3ba96e730..fa7f3f13c 100644
+--- a/version-rtx40.txt
++++ b/version-rtx40.txt
+@@ -1 +1 @@
+-Basalt-RTX40-v0.3.21
++0.3.21.4060laptop

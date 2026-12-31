@@ -6,8 +6,7 @@ import time
 
 from serve.engine.console import LINES as CONSOLE_LINES, ConsoleLines
 from serve.engine.process_control import slot_progress
-from serve.engine.process_lines import (AUTO_FLAGS, PreemptClock, conversation_facts, engine_line, info_facts,
-                                        log_unparsed, short_read_facts)
+from serve.engine.process_lines import AUTO_FLAGS, PreemptClock, conversation_facts, engine_line, info_facts, log_unparsed
 
 
 # Engine lines for an unrecoverable verifier: the process may stay alive and print DONE, but must take no more requests.
@@ -30,14 +29,15 @@ class EngineRun:
         self.load_status = {}
         self.conversation = {}
         self.conversation_totals = None
-        self.short_read = None
         self.console = ConsoleLines()
         self.preempts = PreemptClock()
         self.slot_q = []
         self.lines: queue.Queue = queue.Queue()
         self.prompt_q: queue.Queue = queue.Queue()      # the engine's answers to held prompts
         self.trace_q: queue.Queue = queue.Queue()       # the flight recorder's TRACE answers, never a reply line
+        self.cache_pending = False                     # a timed-out clear still owes one reply on this run
         self.cache_q: queue.Queue = queue.Queue()       # the CACHE CLEAR answers, never a reply line
+        self.on_left = None                             # called with the engine's answers to LEFT
         self.slot_ends = 0                              # BDONE lines so far: a request that got BWAIT waits for the next
         self.batch_progress = 0.0                       # batch replies can advance while a slot or admission waits
 
@@ -119,17 +119,17 @@ class EngineRun:
                         ct["restored_ms"] += float(facts.get("restored_ms") or 0.0)
                         self.conversation_totals = ct
                     continue
-                if line.startswith("SREAD "):               # adaptive short-read prompt router figures; never a reply line
-                    facts = short_read_facts(line)
-                    if facts:
-                        self.short_read = facts
-                    continue
                 if line.startswith("TRACE "):               # the flight recorder's answer; never a reply line
                     trace_q.put(line)
                     continue
                 if line.startswith("CACHE "):               # the answer to CACHE CLEAR; never a reply line
                     cache_q.put(line)
                     continue
+                if line.startswith("ERR engine_exit: "):
+                    # The child is exiting, but its teardown can outlast an immediate retry.
+                    # Publish EOF to every queue only after this run is marked ended.
+                    self.silent_note = line.removeprefix("ERR engine_exit: ").strip() or "the engine is exiting"
+                    break
                 if line.startswith(FATAL_PREFIXES):         # before batch routing
                     self.silent_note = "unrecoverable verification failure: " + line[4:].strip()
                     self.ended = True
@@ -138,6 +138,10 @@ class EngineRun:
                     except OSError:
                         pass
                     break                                   # publish EOF, never the trailing DONE
+                if line.startswith("LEFT "):                # what the engine holds of a waiting prompt
+                    if self.on_left is not None:
+                        self.on_left(line)
+                    continue
                 if line.startswith(("PROMPT ", "PHEAD ")):  # input-thread answers, for whoever sent them
                     prompt_q.put(line)
                     continue

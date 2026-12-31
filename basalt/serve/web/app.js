@@ -3,7 +3,7 @@
    stop() when it is hidden; everything that runs on its own (the log stream, the animation frames, the saver) lives between the two. */
 (globalThis.BTViews ??= {}).console = (() => {
 const { $, clamp, num, fmt, clock, gib, esc, html, text, title, tick, storeGet, storeSet, tail, stats, nice, lines, poly, area, baseLine, spark, miniChart, hoverChart, big, dur, cached, usd, heatAt, heatTop } = BTConsoleKit;
-const { link, bar, kv, drawSlots, ctxHistory, lastList, cacheList, shortReadList, drawReq } = BTConsolePanes;
+const { link, bar, kv, drawSlots, ctxHistory, lastList, cacheList, drawReq } = BTConsolePanes;
 const apiKey = () => BTLock.key();
 let M = null;          // the last combined state snapshot
 let active = false;    // shown: the only time anything here draws or runs
@@ -18,16 +18,17 @@ const ahead = (o, k) => o == null ? undefined : o[k];
 let gid = 0;
 // a hardware chart: filled line between lo and hi; `limit` draws a dashed line at the top
 function sbChart(a, lo, hi, accent, limit) {
+  const id = `sbg${++gid}`, tint = accent ? "255,122,61" : "154,164,173";
   const segs = lines(a, v => clamp(100 - (v - lo) / (hi - lo) * 100, 1, 99));
-  const stroke = accent ? "var(--accent)" : "var(--cobalt)", fill = accent ? "var(--accent-soft)" : "var(--cobalt-soft)";
-  return `<div class="sb-ch"><svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">${baseLine}`
-    + (limit ? `<line x1="0" y1="1" x2="100" y2="1" stroke="var(--copper)" stroke-opacity=".5" stroke-width="1" stroke-dasharray="2 3" vector-effect="non-scaling-stroke"/>` : "")
-    + segs.map(p => area(p, fill) + poly(p, `stroke="${stroke}" stroke-width="1.6"`)).join("")
+  return `<div class="sb-ch"><svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><defs><linearGradient id="${id}" x1="0" y1="0" x2="0" y2="1">`
+    + `<stop offset="0" stop-color="rgba(${tint},.16)"/><stop offset="1" stop-color="rgba(${tint},.02)"/></linearGradient></defs>${baseLine}`
+    + (limit ? `<line x1="0" y1="1" x2="100" y2="1" stroke="var(--basalt-500)" stroke-width="1" stroke-dasharray="2 3" vector-effect="non-scaling-stroke"/>` : "")
+    + segs.map(p => area(p, `url(#${id})`) + poly(p, `stroke="${accent ? "var(--accent)" : "var(--fg-2)"}" stroke-width="1.5"`)).join("")
     + `</svg></div>`;
 }
 /* ---- session figures ---- */
 const uptime = () => num(M?.started) && M.started > 0 ? dur(Date.now() - M.started * 1000) : "-";
-function drawTotals(t) {
+function drawTotals(t, model) {
   const n = t && num(t.requests) ? t : null;
   const cost = n && num(n.cost_usd) && n.cost_usd > 0 ? `<b>${usd(n.cost_usd)}</b> · ` : "";
   html($("#totals"), n ? `${cost}<b>${esc(BTI18N.t('totals.line', { requests: fmt(n.requests), prompt: big(n.prompt), output: big(n.written) }))}</b>` : "");
@@ -36,8 +37,7 @@ function drawTotals(t) {
   const cachePrices = n && ((n.cost_cache_write_per_million != null && n.cost_cache_write_per_million !== ci) || (n.cost_cache_hit_per_million != null && n.cost_cache_hit_per_million !== ci));
   const pricing = n && (ci || n.cost_output_per_million) ? BTI18N.t(cachePrices ? 'totals.pricingCache' : 'totals.pricingBase', { input: ci, output: n.cost_output_per_million, write: n.cost_cache_write_per_million ?? ci, hit: n.cost_cache_hit_per_million ?? ci }) : "";
   title($("#totals"), (tip + (pricing ? `\n${pricing}` : "")) || BTI18N.t('totals.pricingAndTotals'));
-  lastTotals = t;
-  $("#totals").onclick = () => openPricing();
+  $("#totals").onclick = () => { if (model && t) openPricing(model, t); };
 }
 
 
@@ -97,8 +97,8 @@ function drawHero(live, hist, reqs, best, slots, total) {
   html($("#dec-k"), `${esc(BTI18N.t('hero.decode'))}${!liveDec && last != null ? `<span>${esc(BTI18N.t('hero.decodeLastRequest'))}</span>` : liveDec ? `${total > 1 ? `<span>${esc(BTI18N.t('hero.allSlots'))}</span>` : ""}<span>${esc(BTI18N.t('hero.last2s'))}</span>` : ""}`);
   fig($("#dec-v"), num(dec) ? dec.toFixed(1) : null, "tok/s");
   $("#dec-v").classList.toggle("idle", !liveDec);
-  $("#dec-v").style.color = liveDec ? "var(--accent)" : "";
-  heroChart($("#dec-chart"), tail(hist.tok_s), liveDec ? "var(--accent)" : "var(--fg-2)", liveDec ? "var(--accent-soft)" : "var(--cobalt-soft)", dec);
+  $("#dec-v").style.color = liveDec ? heatAt(Math.max(.56, clamp(dec / heatTop(best.decode && best.decode.tok_s, dec), 0, 1))) : "";
+  heroChart($("#dec-chart"), tail(hist.tok_s), liveDec ? "var(--accent)" : "var(--fg-2)", liveDec ? "rgba(255,122,61,.14)" : "rgba(154,164,173,.08)", dec);
   hoverChart($("#dec-chart"), tail(hist.tok_s));
   const bd = best.decode, bp = bestRead(best, reqs), conv = M.conversation;
   const act = slots.filter(x => x.is_processing).length;
@@ -111,30 +111,15 @@ function drawHero(live, hist, reqs, best, slots, total) {
   const rp = reqs.find(realRead), lastPre = rp ? readRate(rp) : null;
   const livePre = reading && num(live.prefill_tok_s_mean) && live.prefill_tok_s_mean > 0;
   const pre = livePre ? live.prefill_tok_s_mean : lastPre;
-  const sr = M && M.short_read;
-  let srBadge = "";
-  if (sr && sr.mode) {
-    const modeKey = sr.mode === "auto" ? 'shortRead.modeAuto' : sr.mode === "fixed" ? 'shortRead.modeFixed' : 'shortRead.modeOff';
-    const modeLabel = BTI18N.t(modeKey);
-    const moved = sr.mode === "auto" && num(sr.initial) && num(sr.limit) && sr.limit !== sr.initial;
-    const label = sr.mode === "off" ? modeLabel : moved ? `${modeLabel} · ${fmt(sr.initial)} → ${fmt(sr.limit)}` : `${modeLabel} · ${fmt(sr.limit)}`;
-    const tip = BTI18N.t('shortRead.badgeTip', { mode: modeLabel, limit: fmt(sr.limit || 0), initial: fmt(sr.initial || 0), moves: fmt(sr.moves || 0) });
-    srBadge = `<span class="sr-pill${moved ? " moved" : sr.mode === "auto" ? " auto" : ""}" title="${esc(tip)}">${esc(label)}</span>`;
-  }
-  html($("#pre-k"), `${esc(BTI18N.t('hero.prefill'))}${!livePre && lastPre != null ? `<span>${rp === reqs[0] ? esc(BTI18N.t('hero.prefillLastRequest')) : esc(BTI18N.t('hero.lastRead'))}</span>` : ""}${srBadge}`);
+  html($("#pre-k"), `${esc(BTI18N.t('hero.prefill'))}${!livePre && lastPre != null ? `<span>${rp === reqs[0] ? esc(BTI18N.t('hero.prefillLastRequest')) : esc(BTI18N.t('hero.lastRead'))}</span>` : ""}`);
   fig($("#pre-v"), num(pre) ? fmt(pre) : null, "tok/s");
   $("#pre-v").classList.toggle("idle", !livePre);
-  $("#pre-v").style.color = livePre ? "var(--cobalt)" : "";
+  $("#pre-v").style.color = livePre ? heatAt(Math.max(.56, clamp(pre / heatTop(bp && bp.tok_s, pre), 0, 1))) : "";
   const pa = tail(hist.prefill_tok_s_mean).map(v => v > 0 ? v : v === 0 ? 0 : null);
-  heroChart($("#pre-chart"), pa, "var(--cobalt)", "var(--cobalt-soft)", pre);
+  heroChart($("#pre-chart"), pa, livePre ? "var(--accent)" : "var(--fg-2)", "rgba(154,164,173,.08)", pre);
   hoverChart($("#pre-chart"), pa);
   const lp = r && num(r.prompt_tokens) ? { tokens: fmt(r.prompt_tokens), seconds: num(r.prompt_ms) ? (r.prompt_ms / 1000).toFixed(2) : null } : null;
   const hit = r && r.prompt_tokens > 0 && num(r.reused) ? Math.round(r.reused / r.prompt_tokens * 100) : null;
-  const preBar = $("#pre-bar");
-  if (preBar) {
-    preBar.hidden = hit == null;
-    if (hit != null) html(preBar, `<i style="width:${hit}%;background:var(--cobalt)"></i><i style="width:${100 - hit}%;background:var(--accent)"></i>`);
-  }
   text($("#pre-sub"), lp ? BTI18N.t(lp.seconds != null ? (hit != null ? 'hero.lastPromptTimedCached' : 'hero.lastPromptTimed') : (hit != null ? 'hero.lastPromptPlainCached' : 'hero.lastPromptPlain'), { ...lp, pct: hit }) : "");
   title($("#pre-v"), [lp ? BTI18N.t(lp.seconds != null ? 'hero.lastPromptTitleTimed' : 'hero.lastPromptTitlePlain', lp) : "", hit != null ? BTI18N.t('hero.prefixCacheHitLine', { pct: hit }) : "",
     bp ? BTI18N.t('hero.bestPrefillTitle', { rate: fmt(bp.tok_s), id: bp.id, tokens: fmt(bp.read_tokens) }) : ""].filter(Boolean).join("\n"));
@@ -146,7 +131,8 @@ function drawHero(live, hist, reqs, best, slots, total) {
    quarter of its lookups, a light outline for a lookup off the GPUs in the last second; the heat drawn over it is the routing. Cells change only when the data does. ---- */
 const T_VRAM = "var(--t-vram)", T_PEER = "var(--t-peer)", T_CPU = "var(--t-cpu)", T_SSD = "var(--warn)";
 const TIERS = ["t0", "t1", "t2", "t3"], SPLIT_CELLS = 640;
-let mapKey = "", easeSeq = 0;
+let mapDrawn = true;    // a frame was drawn since the last map update
+let mapKey = "", easeFrame = null;
 const MAP_CELLS = 576;   // the engine's map: every model's experts (or a dense model's weights) over 576 cells
 const MAP_SHAPES = [72, 64, 48, 36, 32, 24, 18, 16, 12];   // column counts that make a full block of 576
 let mapCols = 36;   // the drawn block's columns: each row is a band of layers, top to bottom
@@ -166,8 +152,12 @@ function mapLayout(N, W, H, g = 2, pad = 0) {
   }
   return best || { c: 40, r: Math.ceil(N / 40), w: 8, h: 9.2 };
 }
+function cancelEase() {
+  if (easeFrame != null) cancelAnimationFrame(easeFrame);
+  easeFrame = null;
+}
 function snapMap() {
-  easeSeq++;
+  cancelEase();
   const el = $("#exp-map");
   el.classList.remove("eased");
   if (typeof el.getAnimations === "function") {
@@ -176,12 +166,16 @@ function snapMap() {
   }
 }
 function easeMap() {
-  const seq = ++easeSeq, el = $("#exp-map");
+  cancelEase();
+  const el = $("#exp-map");
   el.classList.remove("eased");
   if (!active || document.hidden) return;
-  requestAnimationFrame(() => requestAnimationFrame(() => {
-    if (seq === easeSeq && active && !document.hidden) el.classList.add("eased");
-  }));
+  easeFrame = requestAnimationFrame(() => {
+    easeFrame = requestAnimationFrame(() => {
+      easeFrame = null;
+      if (active && !document.hidden) el.classList.add("eased");
+    });
+  });
 }
 function buildMap(N, pad = 0) {
   const el = $("#exp-map"), W = el.clientWidth, H = el.clientHeight;
@@ -209,6 +203,10 @@ function buildMap(N, pad = 0) {
 // cls[i], op[i]: each cell's class and fill opacity ("" keeps the stylesheet's)
 function paintMap(cls, op, pad = 0) {
   if (document.hidden || !buildMap(cls.length, pad)) return;
+  // no frame since the last update: the page counts as visible but is not drawn (a locked screen, a covered window), so
+  // transitions would never finish; drop them, and easeMap turns easing back on once frames return
+  if (mapDrawn) { mapDrawn = false; requestAnimationFrame(() => { mapDrawn = true; }); }
+  else if ($("#exp-map").classList.contains("eased")) { snapMap(); easeMap(); }
   $("#exp-map").querySelectorAll("polygon").forEach((el, i) => {
     if (el.getAttribute("class") !== cls[i]) el.setAttribute("class", cls[i]);
     // the decayed "recent" counts drift every frame and move the opacity by less than the eye can see: writing that
@@ -320,7 +318,6 @@ function sweepFrame(dt) {
 function actFrame(dt) {
   if (XA.sweep) return sweepFrame(dt);
   const g = XA.cv.getContext("2d"), n = XA.heat.length, R = XA.R, rate = XA.rate;
-  const light = typeof BTBar !== "undefined" && typeof BTBar.theme === "function" && BTBar.theme() === "light";
   g.clearRect(0, 0, XA.W, XA.H);
   const up = 1 - Math.exp(-dt / .25), down = 1 - Math.exp(-dt / 1.4), fade = Math.exp(-dt / .28);
   // sparks: Poisson at each cell's own rate, all of them scaled to ~90 a second at most
@@ -340,25 +337,24 @@ function actFrame(dt) {
     const v = Math.max(h, s * .9);
     if (v > .01) busy = true;
     if (v < .04) continue;
-    // active routed cells glow copper-ember, keeping source-over in light mode so pale paper never washes out
-    const col = heatAt(light ? (.42 + .34 * Math.min(1, h + s * .35)) : (.36 + .52 * Math.min(1, h + s * .45)));
+    // the cell: the ember scale by heat, a spark lifts it toward gold
+    const col = heatAt(.3 + .56 * Math.min(1, h + s * .45));
     g.globalCompositeOperation = "source-over";
-    g.globalAlpha = Math.min(1, v * (light ? .92 : 1.15));
+    g.globalAlpha = Math.min(1, v * 1.15);
     g.fillStyle = col;
     actHex(g, XA.xs[i], XA.ys[i], R * .96); g.fill();
-    if (!light) {
-      g.globalCompositeOperation = "lighter";
-      if (s > .3) { g.globalAlpha = (s - .3) * .8; g.fillStyle = heatAt(.9); actHex(g, XA.xs[i], XA.ys[i], R * .5); g.fill(); }
-      if (v > .5) { g.globalAlpha = (v - .5) * .28; g.fillStyle = col; actHex(g, XA.xs[i], XA.ys[i], R * 2); g.fill(); }
-    }
+    g.globalCompositeOperation = "lighter";
+    if (s > .3) { g.globalAlpha = (s - .3) * .8; g.fillStyle = heatAt(.9); actHex(g, XA.xs[i], XA.ys[i], R * .5); g.fill(); }
+    // the glow: a wider, faint hex around the hot ones
+    if (v > .5) { g.globalAlpha = (v - .5) * .3; g.fillStyle = col; actHex(g, XA.xs[i], XA.ys[i], R * 2); g.fill(); }
   }
-  g.globalCompositeOperation = light ? "source-over" : "lighter";
-  // ripples: a copper hex outline that widens and fades over ~0.9 s
+  g.globalCompositeOperation = "lighter";
+  // the ripples: an ember hex outline that widens and fades over ~0.9 s
   g.lineWidth = 1;
   XA.rip = XA.rip.filter(r => (r.a += dt / .9) < 1);
   for (const r of XA.rip) {
-    g.globalAlpha = (light ? .34 : .28) * (1 - r.a) * (1 - r.a);
-    g.strokeStyle = heatAt(light ? .55 : (.7 + .16 * (1 - r.a)));
+    g.globalAlpha = .28 * (1 - r.a) * (1 - r.a);
+    g.strokeStyle = heatAt(.7 + .16 * (1 - r.a));
     actHex(g, XA.xs[r.i], XA.ys[r.i], R * (1.1 + r.a * 2.4)); g.stroke();
   }
   g.globalAlpha = 1; g.globalCompositeOperation = "source-over";
@@ -368,20 +364,11 @@ new ResizeObserver(() => { mapKey = ""; if (M) draw(); }).observe($("#exp-map"))
 // the column reads like decode and prefill: the first tier is the figure, the others and the held count are the line under it.
 // ram: the CPU swatch drawn as the map draws a RAM cell (dark with an outline)
 const swatch = (t, ram, inner) => `<span class="sw${ram && t[3] !== "t0" && t[3] !== "t1" ? " ram" : ""}" style="--c:${t[1]}">${inner}</span>`;
-function drawStrata(tiers) {
-  const el = $("#exp-strata");
-  if (!el) return;
-  const tot = tiers.reduce((a, t) => a + (t[2] > 0 && !t[4] ? t[2] : 0), 0);
-  el.hidden = !(tot > 0);
-  if (!(tot > 0)) return;
-  html(el, tiers.filter(t => t[2] > 0 && !t[4]).map(t => `<i style="width:${(t[2] / tot * 100).toFixed(2)}%;background:${t[1]}" title="${esc(t[0])}"></i>`).join(""));
-}
 function legend(tiers, ram, value, unit, extra) {
   const [first, ...rest] = tiers;
   html($("#exp-v"), `${first[2] == null || first[4] ? "-" : esc(value(first[2]))}<small>${unit ? `${esc(unit)} ` : ""}${swatch(first, ram, esc(first[0]))}</small>`);
   html($("#exp-leg"), [...rest.map(t => swatch(t, ram, `${esc(t[0])} <b>${t[2] == null || t[4] ? "-" : esc(value(t[2]) + (unit ? ` ${unit}` : ""))}</b>`)),
     ...(extra ? [`<span>${esc(extra)}</span>`] : [])].join(""));   // the entries are spaced by the legend's gap, no separator
-  drawStrata(tiers);
 }
 function drawExperts(eng, r, peers) {
   // a dense model has no experts: the column says where its weights live, and flags any that are off the GPU
@@ -454,24 +441,6 @@ const onKey = e => {
   else if (k === "l") setTab("logs");
 };
 $("#ticker").addEventListener("click", () => setTab("logs"));
-function drawVitals(G, st) {
-  const el = $("#gpu-vitals");
-  if (!el) return;
-  if (!G || !G.length || tab === "logs") { el.hidden = true; return; }
-  const g0 = G[0], named = Object.fromEntries(((st && st.gpus) || []).map(g => [g.index, shortGpu(g.name)]));
-  const label = G.length === 1 ? (named[g0.index] || "GPU 0") : `${G.length} GPUs`;
-  const used = G.reduce((a, g) => a + (num(g.mem_used) ? g.mem_used : 0), 0);
-  const tot = G.reduce((a, g) => a + (num(g.mem_total) ? g.mem_total : 0), 0);
-  const pct = tot > 0 ? clamp(used / tot * 100, 0, 100).toFixed(1) : "0";
-  const maxT = G.reduce((m, g) => num(g.temp) ? Math.max(m, g.temp) : m, -1);
-  const sumW = G.reduce((a, g) => a + (num(g.power) ? g.power : 0), 0);
-  const hasW = G.some(g => num(g.power));
-  const parts = [`<span><b>${esc(label)}</b></span>`];
-  if (tot > 0) parts.push(`<span class="vram-mini"><span>VRAM <b>${gib(used)}</b> / ${gib(tot)} GiB</span><span class="vram-track"><i class="vram-fill" style="width:${pct}%"></i></span></span>`);
-  if (maxT >= 0 || hasW) parts.push(`<span>${maxT >= 0 ? `<b>${Math.round(maxT)}°C</b>` : ""}${maxT >= 0 && hasW ? " · " : ""}${hasW ? `<b>${Math.round(sumW)}W</b>` : ""}</span>`);
-  el.hidden = false;
-  html(el, parts.join(`<span class="v-sep" aria-hidden="true"></span>`));
-}
 function drawTabs(live, reqs, slots, total, G) {
   const n = live.queued || 0, active = slots.filter(s => s.is_processing).length;
   // while a slot runs, busy over all; otherwise the slot count, in grey
@@ -483,12 +452,10 @@ function drawTabs(live, reqs, slots, total, G) {
   html($("#tabs"), T.map(t => `<button type="button" role="tab" data-t="${t[0]}" aria-selected="${t[0] === tab}">`
     + `<span>${esc(t[1])}</span>${t[2] ? `<em class="${t[3]}">${esc(t[2])}</em>` : ""}</button>`).join(""));
   title($("#tabs").lastElementChild, warnCount ? BTI18N.t('tabs.logLinesWarnings', { n: fmt(logCount), warnings: warnCount }) : BTI18N.t('tabs.logLines', { n: fmt(logCount) }));
-  drawVitals(G, M && M.hardware_static);
 }
 function drawPanes() {
   TABS.forEach(t => { $(`#p-${t}`).hidden = t !== tab; });
   $("#lfilter").hidden = tab !== "logs"; if (tab !== "logs") $("#jump").hidden = true;
-  if ($("#gpu-vitals")) $("#gpu-vitals").hidden = tab === "logs" || !(M && M.hardware && M.hardware.gpus && M.hardware.gpus.length);
   if (tab === "logs" && follow) logEl.scrollTop = logEl.scrollHeight;   // a hidden log cannot scroll; catch up when shown
 }
 
@@ -503,9 +470,9 @@ function sessionList(t) {
       + kv(esc(BTI18N.t('requests.averageRead')), n.prompt_ms > 0 ? `${fmt((n.prompt - n.reused) / (n.prompt_ms / 1000))} <span class="u">tok/s</span>` : "-")
       + kv(esc(BTI18N.t('requests.countingSince')), esc(since)) : kv(esc(BTI18N.t('requests.requestsServed')), "-")) + `</dl>`;
 }
-// Stats: the tokens of the recent requests, adaptive prompt routing, the last request with the best since the server started, and the totals
+// Stats: the tokens of the recent requests, the last request with the best since the server started, and the totals
 function drawStats(live, reqs) {
-  html($("#p-stats"), `<div class="stats-tab"><div class="rq-side chart">${ctxHistory(reqs)}${shortReadList(M.short_read, live)}</div><div class="rq-side fixed">${lastList(reqs, M.best || {})}${cacheList(M.conversation, live)}</div>`
+  html($("#p-stats"), `<div class="stats-tab"><div class="rq-side chart">${ctxHistory(reqs)}</div><div class="rq-side fixed">${lastList(reqs, M.best || {})}${cacheList(M.conversation, live)}</div>`
     + `<div class="rq-side fixed">${sessionList(M.totals)}</div></div>`);
 }
 
@@ -632,8 +599,7 @@ function drawHw(hw, st, hist, eng) {
    middle one ember. Canvas at 8 frames a second, skipped while the tab is hidden and stopped when a model loads;
    prefers-reduced-motion draws one still frame. ---- */
 const SS = { on: false, timer: 0, cells: [], hot: [], mark: [], W: 0, H: 0, R: 19, t0: 0 };
-const STONE_DARK = [[18, 25, 38], [22, 31, 47], [26, 37, 56], [31, 43, 64], [20, 28, 42]];
-const STONE_LIGHT = [[236, 234, 226], [229, 226, 217], [222, 219, 209], [233, 231, 223], [226, 223, 213]];
+const STONE = [[26, 32, 37], [34, 42, 49], [40, 49, 58], [44, 53, 62], [31, 38, 44]];
 const mix = (a, b, f) => a.map((x, k) => Math.round(x + (b[k] - x) * f));
 function saverLayout() {
   const c = $("#ss"), r = c.getBoundingClientRect(), dpr = Math.min(2, devicePixelRatio || 1);
@@ -642,7 +608,7 @@ function saverLayout() {
   const R = SS.R, w = R * Math.sqrt(3), sy = R * 1.5;
   SS.cells = [];
   for (let y = 0, row = 0; y < SS.H + R; y += sy, row++)
-    for (let x = row % 2 ? w / 2 : 0; x < SS.W + w; x += w) SS.cells.push({ x, y, idx: (row * 7 + Math.round(x / w) * 13) % 5 });
+    for (let x = row % 2 ? w / 2 : 0; x < SS.W + w; x += w) SS.cells.push({ x, y, base: STONE[(row * 7 + Math.round(x / w) * 13) % STONE.length] });
   if (!SS.cells.length) return;
   // the mark: the cell nearest the centre and its six neighbours
   const near = (px, py) => SS.cells.reduce((b, c, i) => Math.hypot(c.x - px, c.y - py) < Math.hypot(SS.cells[b].x - px, SS.cells[b].y - py) ? i : b, 0);
@@ -656,10 +622,6 @@ function hexPath(g, x, y, R) {
 }
 function saverFrame(still) {
   const g = $("#ss").getContext("2d"), t = (performance.now() - SS.t0) / 1000;
-  const light = typeof BTBar !== "undefined" && typeof BTBar.theme === "function" && BTBar.theme() === "light";
-  const pal = light ? STONE_LIGHT : STONE_DARK;
-  const sweepCol = light ? [185, 221, 211] : [45, 212, 168];
-  const ringCol = light ? [189, 185, 172] : [54, 72, 98];
   g.clearRect(0, 0, SS.W, SS.H);
   // the light band: along the diagonal, one crossing every 40 s
   const span = SS.W + SS.H, pos = still ? span * .35 : ((t / 40 + .3) % 1) * (span + 600) - 300;
@@ -671,11 +633,11 @@ function saverFrame(still) {
   const heat = new Map(SS.hot.map(h => [h.i, 1 - (t - h.t) / 9]));
   SS.cells.forEach((c, i) => {
     const d = (c.x + c.y) - pos, band = Math.exp(-(d * d) / (2 * 200 * 200));
-    let col = mix(pal[c.idx], sweepCol, band * (light ? .55 : .32));
-    if (SS.mark.includes(i)) col = mix(col, ringCol, .75);
+    let col = mix(c.base, [92, 104, 116], band * .7);
+    if (SS.mark.includes(i)) col = mix(col, [70, 82, 94], .75);
     const h = heat.get(i);
-    if (h != null) col = h > .7 ? mix([242, 107, 58], [255, 181, 71], (h - .7) / .3) : mix(col, h > .35 ? [242, 107, 58] : [200, 74, 27], Math.min(1, h / .35));
-    if (i === SS.mark[0]) col = [242, 107, 58];
+    if (h != null) col = h > .7 ? mix([242, 102, 43], [255, 181, 71], (h - .7) / .3) : mix(col, h > .35 ? [242, 102, 43] : [184, 64, 26], Math.min(1, h / .35));
+    if (i === SS.mark[0]) col = [242, 102, 43];
     hexPath(g, c.x, c.y, SS.R); g.fillStyle = `rgb(${col})`; g.fill();
   });
 }
@@ -714,7 +676,7 @@ function draw() {
   const models = M.models || [];
   const listed = live.models ? M.loaded_requests : reqs;     // the Requests tab: with several models loaded, all of theirs
   const none = models.length > 0 && !models.some(m => (m.status.value === "loaded" && m.parked_mib == null) || m.status.value === "loading");
-  drawTotals(M.totals);
+  drawTotals(M.totals, eng.model);
   // no model: the screen saver takes the hero, with one line on how to load one
   $(".hero").classList.toggle("empty", none);
   const noneEl = $("#none");
@@ -829,7 +791,7 @@ function confirm({ title, yes, no }) {
   return new Promise(done => { d.onclose = () => done(d.returnValue === "yes"); });
 }
 
-let lastTotals = null;
+let lastTotals = null, pricing = null, pricePending = null;
 const priceVal = id => { const v = $(id).value.trim(); return v === "" ? null : Math.max(0, parseFloat(v) || 0); };
 // the dialog's live figure: the same formula as serve/totals.py, from the counts and the rates as typed
 function pricePreview() {
@@ -840,21 +802,31 @@ function pricePreview() {
   $("#p-cost").textContent = usd(cost);
   for (const id of ["#p-cw", "#p-ch"]) $(id).placeholder = String(inp);
 }
-function openPricing() {
+function openPricing(model, totals) {
   let d = $("#pricing-dlg");
   if (!d) {
     d = document.createElement("dialog"); d.id = "pricing-dlg"; d.className = "price";
     const field = (id, label, ph = "") => `<label class="price-f"><span data-i18n="${label}"></span><span class="price-in"><i>$</i>`
       + `<input id="${id}" type="number" inputmode="decimal" step="any" min="0" placeholder="${ph}" autocomplete="off"></span></label>`;
-    d.innerHTML = `<form method="dialog" id="p-form"><div class="price-head"><h3 data-i18n="pricing.title"></h3><p data-i18n="pricing.lede"></p></div><div class="price-sum"><div class="cost" id="p-cost">$0</div><div class="meta" id="p-meta"></div></div><div class="price-since" id="p-since"></div><div class="price-grid">${field("p-in", "pricing.input", "0")}${field("p-out", "pricing.output", "0")}${field("p-cw", "pricing.cacheWrite")}${field("p-ch", "pricing.cacheHit")}<div class="price-note" data-i18n="pricing.note"></div></div><div class="price-foot"><button type="button" class="price-reset" id="p-reset" data-i18n="pricing.resetTotals"></button><span class="price-msg" id="p-msg"></span><span class="grow"></span><button type="button" class="price-ghost" id="p-close" data-i18n="pricing.cancel"></button><button type="submit" class="price-save" data-i18n="pricing.save"></button></div></form>`;
+    d.innerHTML = `<form method="dialog" id="p-form"><div class="price-head"><h3 data-i18n="pricing.title"></h3><p data-i18n="pricing.lede"></p><p id="p-model"></p></div><div class="price-sum"><div class="cost" id="p-cost">$0</div><div class="meta" id="p-meta"></div></div><div class="price-since" id="p-since"></div><div class="price-grid">${field("p-in", "pricing.input", "0")}${field("p-out", "pricing.output", "0")}${field("p-cw", "pricing.cacheWrite")}${field("p-ch", "pricing.cacheHit")}<div class="price-note" data-i18n="pricing.note"></div></div><div class="price-foot"><button type="button" class="price-reset" id="p-reset" data-i18n="pricing.resetTotals"></button><span class="price-msg" id="p-msg"></span><span class="grow"></span><button type="button" class="price-ghost" id="p-close" data-i18n="pricing.cancel"></button><button type="submit" class="price-save" data-i18n="pricing.save"></button></div></form>`;
     BTI18N.apply(d);
     document.body.append(d);
     $("#p-form").onsubmit = e => { e.preventDefault(); savePricing(); };
     $("#p-close").onclick = () => d.close();
     $("#p-reset").onclick = resetTotals;
+    d.addEventListener("close", () => {
+      if (d.open) return;                              // already reopened
+      clearTimeout($("#p-reset")._t);
+      pricing = null;
+    });
     d.addEventListener("input", pricePreview);
     d.onclick = e => { if (e.target === d) d.close(); };
   }
+  pricing = { model };
+  lastTotals = totals;
+  $("#p-model").textContent = model;
+  priceControls();
+  clearTimeout($("#p-reset")._t);
   const t = lastTotals || {}, ci = t.cost_input_per_million || 0;
   $("#p-in").value = ci || "";
   $("#p-out").value = t.cost_output_per_million || "";
@@ -888,18 +860,42 @@ function drawPricing() {
 }
 const resetLabel = (b, key) => { b.setAttribute("data-i18n", key); BTI18N.apply(b); };
 const authHeaders = () => ({ "Content-Type": "application/json", ...(apiKey() ? { Authorization: `Bearer ${apiKey()}` } : {}) });
-async function savePricing() {
-  const body = { cost_input_per_million: priceVal("#p-in") ?? 0, cost_output_per_million: priceVal("#p-out") ?? 0,
-                 cost_cache_write_per_million: priceVal("#p-cw"), cost_cache_hit_per_million: priceVal("#p-ch") };
+function priceControls() {
+  const dlg = $("#pricing-dlg");
+  for (const el of dlg.querySelectorAll("input")) el.disabled = pricePending === pricing;
+  for (const el of dlg.querySelectorAll(".price-save, #p-reset")) el.disabled = !!pricePending;
+}
+async function pricePost(path, change) {
+  const owner = pricing, dlg = $("#pricing-dlg");
+  if (!owner || pricePending || !dlg.open) return;
+  const current = () => pricing === owner && dlg.open;
+  pricePending = owner;
+  priceControls();
+  const reset = $("#p-reset");
+  clearTimeout(reset._t); reset.classList.remove("armed"); resetLabel(reset, 'ui.resetTotals');
   try {
-    const r = await fetch("api/pricing", { method: "POST", headers: authHeaders(), body: JSON.stringify(body) });
+    const r = await fetch(path, { method: "POST", headers: authHeaders(), body: JSON.stringify({ model: owner.model, ...change }) });
+    if (!current()) return;
     const d = await r.json().catch(() => ({}));
+    if (!current()) return;
     if (!r.ok) return priceMsg(d.error?.message ? { text: d.error.message } : { key: 'ui.errorStatus', params: { status: r.status } }, "err");
-    $("#pricing-dlg").close();
-  } catch (e) { priceMsg({ text: e.message }, "err"); }
+    if (path === "api/pricing") { dlg.close(); return; }
+    priceMsg({ key: 'ui.totalsReset' }, "ok");
+    lastTotals = { ...lastTotals, requests: 0, prompt: 0, reused: 0, written: 0, since: Date.now() / 1000 };
+    sinceNow = true; drawPricing(); pricePreview();
+  } catch (e) { if (current()) priceMsg({ text: e.message }, "err"); }
+  finally {
+    pricePending = null;
+    if (dlg.open && pricing) priceControls();            // a reopened dialog may now submit
+  }
+}
+function savePricing() {
+  return pricePost("api/pricing", { cost_input_per_million: priceVal("#p-in") ?? 0, cost_output_per_million: priceVal("#p-out") ?? 0,
+    cost_cache_write_per_million: priceVal("#p-cw"), cost_cache_hit_per_million: priceVal("#p-ch") });
 }
 // two clicks: the first arms it (and says what it does), the second resets
-async function resetTotals() {
+function resetTotals() {
+  if (!pricing || pricePending) return;
   const b = $("#p-reset");
   if (!b.classList.contains("armed")) {
     b.classList.add("armed"); resetLabel(b, 'ui.clickAgainToReset');
@@ -907,15 +903,7 @@ async function resetTotals() {
     clearTimeout(b._t); b._t = setTimeout(() => { b.classList.remove("armed"); resetLabel(b, 'ui.resetTotals'); priceMsg(""); }, 4000);
     return;
   }
-  clearTimeout(b._t); b.classList.remove("armed"); resetLabel(b, 'ui.resetTotals');
-  try {
-    const r = await fetch("api/totals-reset", { method: "POST", headers: authHeaders(), body: "{}" });
-    const d = await r.json().catch(() => ({}));
-    if (!r.ok) return priceMsg(d.error?.message ? { text: d.error.message } : { key: 'ui.errorStatus', params: { status: r.status } }, "err");
-    priceMsg({ key: 'ui.totalsReset' }, "ok");
-    lastTotals = { ...(lastTotals || {}), requests: 0, prompt: 0, reused: 0, written: 0, since: Date.now() / 1000 };
-    sinceNow = true; drawPricing(); pricePreview();
-  } catch (e) { priceMsg({ text: e.message }, "err"); }
+  return pricePost("api/totals-reset", {});
 }
 
 /* ---- a language switch: every string on this view is read from state at draw time, so redraw from it. The static markup was
@@ -948,14 +936,7 @@ function onVisibility() {
   if (tab === "logs" && follow) logEl.scrollTop = logEl.scrollHeight;
   if (mapKey) easeMap();
 }
-if (typeof BTBar !== "undefined" && typeof BTBar.onThemeChange === "function") {
-  BTBar.onThemeChange(() => {
-    if (SS.on) saverFrame(still());
-    if (XA.cv && active) actFrame(0);
-    if (active) draw();
-  });
-}
-// the shell's three calls
+/* ---- the shell's three calls ---- */
 // shown: draw what the bar already holds and open the log stream (it resumes after the last line it took)
 function start() {
   active = true;

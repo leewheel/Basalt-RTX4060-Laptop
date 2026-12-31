@@ -255,13 +255,14 @@ public static class ModelCardAnalysisService
         if (minEngine.Length > 0 || testedEngine.Length > 0)
         {
             if (minEngine.Length > 0) sb.Append($"模型卡要求官方 Basalt ≥ {minEngine}");
-            if (testedEngine.Length > 0) sb.Append($"，作者实测验证的官方引擎版本为 {testedEngine}（commit 09a63c28）");
-            sb.AppendLine("——这里的版本号指 jesdga95 官方引擎基线版本。");
-            sb.AppendLine($"⚠️ 两套编号不可直接比大小：你界面上显示的 {localEngineVersion} 是 marcello 的 RTX40 Ada 移植分支（Basalt-RTX40）独立发布编号（记录在仓库 version-rtx40.txt 文件）；而本分支 CMakeLists.txt 里真正的上游引擎基线版本是 {localCaps.UpstreamBase}（对应 D:\\0.Basalt\\Basalt40-Origin\\Basalt-RTX40 源码）。");
+            if (testedEngine.Length > 0) sb.Append($"，作者实测验证的官方引擎版本为 {testedEngine}");
+            sb.AppendLine("——这里的版本号指官方 Basalt 引擎基线版本。");
+            string baseNote = localCaps.UpstreamBase.Length > 0 ? localCaps.UpstreamBase : "未从本机探测到";
+            sb.AppendLine($"⚠️ 两套编号不可直接比大小：本机界面显示的 {localEngineVersion} 是 RTX40 分支（Basalt-RTX40）的独立发布编号；而分支真正的上游官方引擎基线版本为 {baseNote}（取自本分支 CMakeLists 版本声明）。");
             if (localCaps.UpstreamBase.Length > 0 && minEngine.Length > 0)
             {
                 if (!VersionLess(localCaps.UpstreamBase, minEngine))
-                    sb.AppendLine($"✅ 基线核对结论：本机上游基线 {localCaps.UpstreamBase} ≥ 模型卡最低要求 {minEngine}，满足版本门槛，并不存在“0.4.7 低于 0.7.0”的问题。");
+                    sb.AppendLine($"✅ 基线核对结论：本机上游基线 {localCaps.UpstreamBase} ≥ 模型卡最低要求 {minEngine}，满足版本门槛，不能拿分支号与基线号直接比大小。");
                 else
                     sb.AppendLine($"⚠️ 基线核对结论：本机上游基线 {localCaps.UpstreamBase} 低于模型卡最低要求 {minEngine}，需升级 RTX40 分支或验证兼容性。");
             }
@@ -271,14 +272,14 @@ public static class ModelCardAnalysisService
                 if (!VersionLess(localCaps.UpstreamBase, tNum))
                     sb.AppendLine($"与作者实测环境对比：本机基线 {localCaps.UpstreamBase} 不低于作者验证的 {testedEngine}。");
                 else
-                    sb.AppendLine($"与作者实测环境差异：作者验证于上游 {testedEngine}，本机基线为 {localCaps.UpstreamBase}（仅相差 0.11→0.12 一个小版本，而非落后几个大版本）。若遇到个别新算子差异，可再核对分支更新。");
+                    sb.AppendLine($"与作者实测环境差异：作者验证于官方基线 {testedEngine}，本机上游基线为 {localCaps.UpstreamBase}（基线低于作者验证版本），若遇到新算子差异建议先升级 RTX40 分支。");
             }
         }
         else
         {
             sb.AppendLine($"模型卡未明确写出最低官方 Basalt 基线版本要求；本机为 RTX40 分支 {localEngineVersion}（上游基线 {localCaps.UpstreamBase}）。");
         }
-        sb.AppendLine($"本机当前运行的引擎二进制（{AppPaths.ExePath}）实测编入特性：DFlash 2 = {(localCaps.HasDflash2 ? "已编入 ✓" : "未检出")}，--drafter 参数 = {(localCaps.HasDrafterFlag ? "已编入 ✓" : "未检出")}，MXFP8 = {(localCaps.HasMxfp8 ? "已编入 ✓" : "未检出")}，hc8 超连接 = {(localCaps.HasHc8 ? "已编入 ✓" : "未检出")}。该包同时内置 MTP 草稿器（可用 --drafter mtp 切换）。");
+        sb.AppendLine($"本机当前运行的引擎二进制（{AppPaths.ExePath}）实测编入特性：DFlash 2 = {(localCaps.HasDflash2 ? "已编入 ✓" : "未检出")}，--drafter 参数 = {(localCaps.HasDrafterFlag ? "已编入 ✓" : "未检出")}，MXFP8 = {(localCaps.HasMxfp8 ? "已编入 ✓" : "未检出")}，hc8 超连接 = {(localCaps.HasHc8 ? "已编入 ✓" : "未检出")}。草稿器支持以模型卡说明及本机 `--list-flags` 参数列表为准（有 `--drafter` 参数时可按模型卡要求切换草稿器）。");
 
         sb.AppendLine();
         sb.AppendLine("【3. 权重包内部构成与模态（以模型卡表格/声明为准）】");
@@ -355,7 +356,9 @@ public static class ModelCardAnalysisService
         }
         if (minEngine.Length > 0)
             res.Highlights.Add(localCaps.UpstreamBase.Length > 0
-                ? $"版本核对：要求官方基线 ≥ {minEngine}，本机基线 {localCaps.UpstreamBase} 达标（{localEngineVersion} 为 RTX40 分支独立编号）"
+                ? (!VersionLess(localCaps.UpstreamBase, minEngine)
+                    ? $"版本核对：要求官方基线 ≥ {minEngine}，本机基线 {localCaps.UpstreamBase} 达标（{localEngineVersion} 为 RTX40 分支独立编号）"
+                    : $"版本核对：要求官方基线 ≥ {minEngine}，本机上游基线 {localCaps.UpstreamBase} 未达标（{localEngineVersion} 为分支独立编号）")
                 : $"官方版本要求：Basalt ≥ {minEngine}");
         if (localCaps.HasDflash2)
             res.Highlights.Add($"草稿器与量化内核已实测编入本机二进制：DFlash 2 + MTP 双草稿器支持，MXFP8/hc8 均支持（Ada sm_89 有专用 int8 路径）");
@@ -689,7 +692,29 @@ public static class ModelCardAnalysisService
                 {
                     var raw = File.ReadAllText(vf).Trim();
                     var m = Regex.Match(raw, @"(\d+\.\d+(?:\.\d+)?(?:-mb)?)");
-                    if (m.Success) c.ShortBranchVer = m.Groups[1].Value;
+                    if (m.Success) c.ShortBranchVer = raw; // 直接显示完整分支号（如 0.3.21.4060laptop）
+                }
+            }
+            catch { }
+            // Release 解压目录没有源码树：从随包分发的 basalt\upstream-baseline.txt / version-rtx40.txt 或 basalt.exe --version 探测
+            try
+            {
+                string bdir = Path.Combine(AppPaths.RootDir, "basalt");
+                if (c.UpstreamBase.Length == 0)
+                {
+                    string bf = Path.Combine(bdir, "upstream-baseline.txt");
+                    if (File.Exists(bf)) { var m = Regex.Match(File.ReadAllText(bf).Trim(), @"^(\d+\.\d+(?:\.\d+)?)"); if (m.Success) c.UpstreamBase = m.Groups[1].Value; }
+                }
+                if (c.ShortBranchVer.Length == 0)
+                {
+                    var vf2 = Path.Combine(bdir, "version-rtx40.txt");
+                    if (File.Exists(vf2)) c.ShortBranchVer = File.ReadAllText(vf2).Trim();
+                }
+                if (File.Exists(AppPaths.ExePath) && c.ShortBranchVer.Length == 0)
+                {
+                    var psi = new System.Diagnostics.ProcessStartInfo(AppPaths.ExePath, "--version") { RedirectStandardOutput = true, UseShellExecute = false, CreateNoWindow = true };
+                    using var pr = System.Diagnostics.Process.Start(psi);
+                    if (pr != null) { var txt = pr.StandardOutput.ReadLine(); if (pr.WaitForExit(5000) && !string.IsNullOrWhiteSpace(txt)) c.ShortBranchVer = txt.Trim(); }
                 }
             }
             catch { }

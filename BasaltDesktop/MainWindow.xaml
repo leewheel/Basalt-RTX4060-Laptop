@@ -5,7 +5,7 @@
         Title="Basalt 桌面 · 本地大模型工作台" Width="1420" Height="890" MinWidth="1060" MinHeight="680"
         Background="{DynamicResource BgBrush}" Foreground="{DynamicResource TextBrush}"
         FontFamily="Microsoft YaHei UI, Segoe UI" FontSize="13"
-        Icon="Assets/app.ico" WindowStartupLocation="CenterScreen"
+        Icon="pack://application:,,,/Assets/app.ico" WindowStartupLocation="CenterScreen"
         Closing="Window_Closing" SourceInitialized="Window_SourceInitialized">
     <Grid>
         <Grid.ColumnDefinitions>

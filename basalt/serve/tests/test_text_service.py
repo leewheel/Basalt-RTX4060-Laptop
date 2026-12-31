@@ -74,7 +74,7 @@ class TextService(unittest.TestCase):
 
     def test_lone_surrogates_in_chat_content_reach_both_prompt_paths_as_replacement_text(self):
         request = self.chat("broken \ud83d, intact 🚀, and broken \udfff", max_tokens=8)
-        expected = "broken \ufffd, intact 🚀, and broken \ufffd"
+        expected = "broken �, intact 🚀, and broken �"
         for takes_text in (True, False):
             with self.subTest(takes_text=takes_text), mock.patch.object(self.engine, "takes_text", takes_text):
                 status, body = self.post("/v1/chat/completions", request)

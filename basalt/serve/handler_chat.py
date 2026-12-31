@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import time
-import traceback
 import uuid
 from contextlib import closing
 
@@ -26,6 +25,11 @@ from serve.handler_body import _checked_max_tokens, _clean_log_token
 
 
 HOSTED_TOOLS_NOTED_MAX = 64                 # cap tracked unknown hosted-tool names per service
+
+
+def json_bytes(obj) -> bytes:
+    # Keep lone surrogates in echoed request fields as JSON escapes and valid text as UTF-8.
+    return json.dumps(obj, ensure_ascii=False).encode("utf-8", errors="backslashreplace")
 
 
 class ChatRoutes:
@@ -59,91 +63,41 @@ class ChatRoutes:
                                              image_access=self._image_access())
         _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
         cancel = self._client_cancel()
-        chunks = primed(self.svc.monitor.capture(
-            openai_chunks(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
-                          session=session, live=self.live, include_usage=include_usage,
-                          pin_session=self._pin_session(), on_taken=commit_date), "openai"), ids)
+        generation = openai_chunks(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
+                                   session=session, live=self.live, include_usage=include_usage,
+                                   pin_session=self._pin_session(), on_taken=commit_date)
+        captured = self.svc.monitor.capture(generation, "openai")
+        with closing(generation), closing(captured):
+            chunks = primed(captured, ids)
+            with closing(chunks):
+                if not req.get("stream"):
+                    result = openai_collect(chunks)
+                else:
+                    try:
+                        self._sse()
+                    except OSError:
+                        cancel.set()                                 # client left: stop the engine
+                        return
+                    more = getattr(self.svc.engine, "has_buffered_token", None)
+                    try:
+                        for c in chunks:
+                            if c is None:
+                                self.wfile.write(b": keep-alive\n\n")      # SSE comment
+                                self.wfile.flush()
+                                continue
+                            self.wfile.write(b"data: " + json_bytes(c) + b"\n\n")
+                            if more is None or not more():
+                                self.wfile.flush()
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
+                    except OSError:
+                        cancel.set()                                 # client left: stop the engine
+                    except EngineDied as e:                          # mid-stream
+                        self._json(503, {"error": {"type": "server_error", "message": self._died(e)}})
+                    except ValueError as e:                          # engine ERR after the stream started: no 400 now
+                        self._json(500, {"error": {"type": "server_error", "message": str(e)}})
         if not req.get("stream"):
-            try:
-                return self._json(200, openai_collect(chunks))
-            except Exception as e:
-                print(f"[server] non-stream collect failed (openai): {type(e).__name__}: {e}\n{traceback.format_exc()}", flush=True)
-                cancel.set()
-                chunks.close()
-                return self._json(500, {"error": {"type": "server_error", "message": f"stream assembly failed: {type(e).__name__}: {e}"}})
-        self._sse()
-        more = getattr(self.svc.engine, "has_buffered_token", None)
-        it = iter(chunks)
-        saw_finish = False
-        first_id = "chatcmpl-" + uuid.uuid4().hex[:24]
-        created_ts = int(time.time())
-        client_gone = False
-        upstream_err = None
-        while True:
-            try:
-                c = next(it)
-            except StopIteration:
-                break
-            except Exception as e:                      # upstream engine / pipeline failure (NOT client socket)
-                upstream_err = f"{type(e).__name__}: {e}"
-                print(f"[server] mid-stream upstream error (openai): {upstream_err}\n{traceback.format_exc()}", flush=True)
-                cancel.set()
-                try:
-                    chunks.close()
-                except Exception:
-                    pass
-                break
-            if c is None:
-                try:
-                    self.wfile.write(b": keep-alive\n\n")
-                    self.wfile.flush()
-                except OSError:
-                    client_gone = True
-                    cancel.set()
-                    break
-                continue
-            choices = c.get("choices") or []
-            if choices:
-                if choices[0].get("finish_reason") is not None:
-                    saw_finish = True
-            if isinstance(c, dict) and c.get("id"):
-                first_id = c["id"]
-            payload = b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n"
-            try:
-                self.wfile.write(payload)
-                if more is None or not more():
-                    self.wfile.flush()
-            except OSError as e:                        # real HTTP client socket write failure
-                print(f"[server] client socket write failed mid-stream (openai): {type(e).__name__}: {e}", flush=True)
-                client_gone = True
-                cancel.set()
-                break
-        if client_gone:
-            try:
-                chunks.close()
-            except Exception:
-                pass
-            return
-        if upstream_err is not None:
-            try:
-                self._stream_error({"error": {"type": "server_error", "message": upstream_err}})
-            except OSError:
-                pass
-            return
-        try:
-            if not saw_finish:                          # never leave clients with an unfinished SSE stream
-                tail = {"id": first_id, "object": "chat.completion.chunk", "created": created_ts,
-                        "model": self.svc.model, "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}]}
-                self.wfile.write(b"data: " + json.dumps(tail, ensure_ascii=False).encode() + b"\n\n")
-            self.wfile.write(b"data: [DONE]\n\n")
-            self.wfile.flush()
-        except OSError:
-            pass
-        finally:
-            try:
-                chunks.close()
-            except Exception:
-                pass
+            return self._json(200, result)
 
     def _responses(self, req):
         """POST /v1/responses (serve/api/responses.py); after the stream starts, errors are response.failed."""
@@ -210,8 +164,7 @@ class ChatRoutes:
         last = time.monotonic()
 
         def send(e):
-            self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
-                             json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+            self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " + json_bytes(e) + b"\n\n")
 
         more = getattr(self.svc.engine, "has_buffered_token", None)
         try:
@@ -357,81 +310,39 @@ class ChatRoutes:
                                              image_access=self._image_access())
         _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
         cancel = self._client_cancel()
-        events = primed(self.svc.monitor.capture(
-            anthropic_events(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
-                              session=session, live=self.live,
-                              pin_session=self._pin_session(), on_taken=commit_date), "anthropic"), ids)
+        generation = anthropic_events(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
+                                      session=session, live=self.live,
+                                      pin_session=self._pin_session(), on_taken=commit_date)
+        captured = self.svc.monitor.capture(generation, "anthropic")
+        with closing(generation), closing(captured):
+            events = primed(captured, ids)
+            with closing(events):
+                if not req.get("stream"):
+                    result = anthropic_collect(events)
+                else:
+                    try:
+                        self._sse()
+                    except OSError:
+                        cancel.set()
+                        return
+                    more = getattr(self.svc.engine, "has_buffered_token", None)
+                    try:
+                        for item in events:
+                            if item is None:
+                                self.wfile.write(b": keep-alive\n\n")
+                                self.wfile.flush()
+                                continue
+                            name, e = item
+                            self.wfile.write(f"event: {name}\n".encode() + b"data: " + json_bytes(e) + b"\n\n")
+                            if more is None or not more():
+                                self.wfile.flush()
+                        self.wfile.flush()
+                    except OSError:
+                        cancel.set()
+                    except EngineDied as e:                          # mid-stream: an Anthropic error event
+                        self._json(503, {"type": "error", "error": {"type": "api_error", "message": self._died(e)}})
+                    except ValueError as e:                          # engine ERR after the stream started
+                        message = e.anthropic_text() if isinstance(e, ContextOverflow) else str(e)
+                        self._json(500, {"type": "error", "error": {"type": "api_error", "message": message}})
         if not req.get("stream"):
-            try:
-                return self._json(200, anthropic_collect(events))
-            except Exception as e:
-                print(f"[server] non-stream collect failed (anthropic): {type(e).__name__}: {e}\n{traceback.format_exc()}", flush=True)
-                cancel.set()
-                events.close()
-                return self._json(500, {"type": "error", "error": {"type": "api_error", "message": f"stream assembly failed: {type(e).__name__}: {e}"}})
-        self._sse()
-        more = getattr(self.svc.engine, "has_buffered_token", None)
-        it = iter(events)
-        saw_stop = False
-        client_gone = False
-        upstream_err = None
-
-        def send_ev(name, obj):
-            self.wfile.write(f"event: {name}\n".encode() + b"data: " +
-                             json.dumps(obj, ensure_ascii=False).encode() + b"\n\n")
-
-        while True:
-            try:
-                item = next(it)
-            except StopIteration:
-                break
-            except Exception as e:                      # upstream engine / pipeline failure (NOT client socket)
-                upstream_err = f"{type(e).__name__}: {e}"
-                print(f"[server] mid-stream upstream error (anthropic): {upstream_err}\n{traceback.format_exc()}", flush=True)
-                cancel.set()
-                try:
-                    events.close()
-                except Exception:
-                    pass
-                break
-            if item is None:
-                try:
-                    self.wfile.write(b": keep-alive\n\n")
-                    self.wfile.flush()
-                except OSError:
-                    client_gone = True
-                    cancel.set()
-                    break
-                continue
-            name, e = item
-            if name == "message_stop":
-                saw_stop = True
-            try:
-                send_ev(name, e)
-                if more is None or not more():
-                    self.wfile.flush()
-            except OSError as ex:                       # real HTTP client socket write failure
-                print(f"[server] client socket write failed mid-stream (anthropic): {type(ex).__name__}: {ex}", flush=True)
-                client_gone = True
-                cancel.set()
-                break
-        if client_gone:
-            try:
-                events.close()
-            except Exception:
-                pass
-            return
-        try:
-            if upstream_err is not None:
-                send_ev("error", {"type": "error", "error": {"type": "api_error", "message": upstream_err}})
-            elif not saw_stop:                          # close thinking/text block cleanly then message_stop
-                send_ev("message_delta", {"type": "message_delta", "delta": {"stop_reason": "max_tokens", "stop_sequence": None}, "usage": {"output_tokens": 0}})
-                send_ev("message_stop", {"type": "message_stop"})
-            self.wfile.flush()
-        except OSError:
-            pass
-        finally:
-            try:
-                events.close()
-            except Exception:
-                pass
+            return self._json(200, result)
