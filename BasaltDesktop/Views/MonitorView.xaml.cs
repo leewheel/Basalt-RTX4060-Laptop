@@ -49,6 +49,54 @@ public partial class MonitorView : UserControl
             App.ReloadConfigs();
             UpdateConfigText();
         }));
+        App.CudaChanged += () => Dispatcher.BeginInvoke(new Action(RefreshCudaSection));
+        RefreshCudaSection();
+    }
+
+    private void RefreshCudaSection()
+    {
+        try
+        {
+            var r = App.CudaReport;
+            CudaProgressText.Text = App.CudaBusy && !string.IsNullOrEmpty(App.CudaProgressText) ? App.CudaProgressText : (string.IsNullOrEmpty(App.CudaProgressText) ? "" : App.CudaProgressText);
+            CudaRecheckBtn.IsEnabled = !App.CudaBusy;
+            CudaRepairBtn.IsEnabled = !App.CudaBusy;
+            if (r == null)
+            {
+                CudaSummaryText.Text = "尚未检测 CUDA 运行环境。";
+                CudaDetailText.Text = "";
+                CudaDot.Fill = Res("TextFaintBrush");
+                CudaStatusBadge.Text = "";
+                return;
+            }
+            CudaSummaryText.Text = r.StatusSummary;
+            CudaDot.Fill = r.AllOk ? Res("GreenBrush") : (r.RuntimeOk ? Res("YellowBrush") : Res("RedBrush"));
+            CudaStatusBadge.Text = r.AllOk ? "正常" : (r.RuntimeOk ? "驱动需升级" : "运行库待补齐");
+            string gpuLine = string.IsNullOrEmpty(r.GpuName) ? "" : $"GPU：{r.GpuName}    ";
+            CudaDetailText.Text = $"{gpuLine}驱动版本：{(string.IsNullOrEmpty(r.DriverVersion) ? "未知" : r.DriverVersion)}    驱动支持 CUDA：{r.DriverCudaText}    运行库目录：{r.EngineBinDir}";
+        }
+        catch { }
+    }
+
+    private async void CudaRecheck_Click(object sender, RoutedEventArgs e)
+    {
+        await App.RunCudaCheckAsync(false);
+        RefreshCudaSection();
+    }
+
+    private async void CudaRepair_Click(object sender, RoutedEventArgs e)
+    {
+        await App.RunCudaCheckAsync(true);
+        RefreshCudaSection();
+    }
+
+    private void CudaDriver_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(CudaCheckService.DriverDownloadUrl) { UseShellExecute = true });
+        }
+        catch { }
     }
 
     private void OnServerStateChanged()
@@ -535,18 +583,29 @@ public partial class MonitorView : UserControl
     private ConfigOption? CurrentConfig() =>
         App.Configs.FirstOrDefault(c => c.FileName == App.Settings.ConfigFile) ?? App.Configs.FirstOrDefault();
 
-    private void Start_Click(object sender, RoutedEventArgs e)
+    private async void Start_Click(object sender, RoutedEventArgs e)
     {
         var cfg = CurrentConfig();
         if (cfg == null) { StateDetail.Text = "未找到 basalt_config*.json 配置文件"; return; }
-        _ = App.Server.StartAsync(cfg);
+        if (App.CudaReport == null || !App.CudaReport.RuntimeOk)
+            await App.RunCudaCheckAsync(true);
+        if (App.CudaReport != null && !App.CudaReport.RuntimeOk)
+        {
+            StateDetail.Text = "缺少 CUDA 运行库，已尝试自动下载补齐；请点击「下载/修复运行库」查看详情。";
+            MessageBox.Show(App.CudaProgressText.Length > 0 ? App.CudaProgressText : App.CudaReport.StatusSummary, "CUDA 运行环境未就绪", MessageBoxButton.OK, MessageBoxImage.Warning);
+            RefreshCudaSection();
+            return;
+        }
+        await App.Server.StartAsync(cfg);
     }
 
-    private void Restart_Click(object sender, RoutedEventArgs e)
+    private async void Restart_Click(object sender, RoutedEventArgs e)
     {
         var cfg = CurrentConfig();
         if (cfg == null) { StateDetail.Text = "未找到 basalt_config*.json 配置文件"; return; }
-        _ = App.Server.RestartAsync(cfg);
+        if (App.CudaReport == null || !App.CudaReport.RuntimeOk)
+            await App.RunCudaCheckAsync(true);
+        await App.Server.RestartAsync(cfg);
     }
 
     private void Stop_Click(object sender, RoutedEventArgs e)

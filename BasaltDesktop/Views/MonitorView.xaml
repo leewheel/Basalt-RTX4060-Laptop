@@ -65,6 +65,27 @@
                 </StackPanel>
             </Border>
 
+            <!-- 运行环境（CUDA / 显卡驱动） -->
+            <Border Style="{StaticResource Card}" Margin="0,18,0,0">
+                <StackPanel>
+                    <DockPanel>
+                        <TextBlock DockPanel.Dock="Right" x:Name="CudaStatusBadge" Style="{StaticResource Faint}" VerticalAlignment="Center"/>
+                        <TextBlock Text="运行环境（CUDA 与显卡驱动）" Style="{StaticResource CardTitle}"/>
+                    </DockPanel>
+                    <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+                        <Ellipse x:Name="CudaDot" Width="10" Height="10" Fill="{DynamicResource TextFaintBrush}" Margin="0,0,9,0" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="CudaSummaryText" Style="{StaticResource Dim}" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                    </StackPanel>
+                    <TextBlock x:Name="CudaDetailText" Style="{StaticResource Faint}" Margin="19,6,0,0" TextWrapping="Wrap"/>
+                    <TextBlock x:Name="CudaProgressText" Text="" Style="{StaticResource Dim}" Foreground="{DynamicResource AccentBrush}" Margin="19,8,0,0" TextWrapping="Wrap"/>
+                    <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+                        <Button x:Name="CudaRecheckBtn" Style="{StaticResource Btn}" Content="重新检测" Click="CudaRecheck_Click" Margin="0,0,8,0"/>
+                        <Button x:Name="CudaRepairBtn" Style="{StaticResource Btn}" Content="下载/修复运行库" Click="CudaRepair_Click" Margin="0,0,8,0"/>
+                        <Button x:Name="CudaDriverBtn" Style="{StaticResource BtnGhost}" Content="官方显卡驱动下载" Click="CudaDriver_Click" ToolTip="驱动版本过低或不兼容时，打开 NVIDIA 官方驱动下载页"/>
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+
             <!-- API 接入 -->
             <Border Style="{StaticResource Card}" Margin="0,18,0,0">
                 <StackPanel>

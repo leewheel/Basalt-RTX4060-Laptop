@@ -20,6 +20,42 @@ public partial class App : Application
     /// <summary>models 目录里已下载但还没有配置文件引用的模型（不是真实配置，供「引擎」页菜单自动创建配置用）。</summary>
     public static List<ConfigOption> UnconfiguredModels { get; private set; } = new();
 
+    public static CudaEnvReport? CudaReport { get; private set; }
+    public static string CudaProgressText { get; private set; } = "";
+    public static bool CudaBusy { get; private set; }
+    public static event Action? CudaChanged;
+
+    public static async Task RunCudaCheckAsync(bool repair)
+    {
+        if (CudaBusy) return;
+        CudaBusy = true;
+        CudaProgressText = repair ? "正在检查并修复 CUDA 运行库..." : "正在检测 CUDA 与显卡驱动...";
+        CudaChanged?.Invoke();
+        try
+        {
+            CudaReport = repair
+                ? await CudaCheckService.EnsureRuntimeAsync(true, s => { CudaProgressText = s; CudaChanged?.Invoke(); })
+                : await CudaCheckService.CheckAsync();
+            CudaProgressText = "";
+            try
+            {
+                Directory.CreateDirectory(AppPaths.DataDir);
+                File.WriteAllText(Path.Combine(AppPaths.DataDir, "cuda-check.log"),
+                    $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] repair={repair}\r\n{CudaReport?.StatusSummary}\r\nBin: {CudaReport?.EngineBinDir}\r\n");
+            }
+            catch { }
+        }
+        catch (Exception ex)
+        {
+            CudaProgressText = ex.Message;
+        }
+        finally
+        {
+            CudaBusy = false;
+            CudaChanged?.Invoke();
+        }
+    }
+
     /// <summary>重新扫描 basalt_config*.json 与 models 目录里尚未配置的已下载模型。</summary>
     public static void ReloadConfigs()
     {
@@ -63,6 +99,11 @@ public partial class App : Application
         Api = new BasaltApi { ApiKey = key };
         Server = new BasaltServer(Api);
         Downloader = new ModelDownloader();
+
+        // 启动时先检测用户机器的 NVIDIA 驱动与 CUDA 运行库；运行库缺失时自动补齐后再启动引擎，避免引擎起不来
+        await RunCudaCheckAsync(repair: false);
+        if (CudaReport != null && !CudaReport.RuntimeOk)
+            await RunCudaCheckAsync(repair: true);
 
         var win = new MainWindow();
         MainWindow = win;

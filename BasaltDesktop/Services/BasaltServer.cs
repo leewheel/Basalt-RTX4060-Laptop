@@ -32,7 +32,7 @@ public sealed class BasaltServer : IDisposable
 
     public const string BrandName = "leewheel-RTX4060Laptop";
 
-    // Extract the engine's own version (e.g. v0.4.7-mb) without mixing it into the project name.
+    // Extract the engine's own version (e.g. v0.3.21.4060laptop) without mixing it into the project name.
     public static string FormatEngineVersion(string? raw)
     {
         if (string.IsNullOrWhiteSpace(raw)) return "";

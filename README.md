@@ -1,85 +1,53 @@
-# Basalt-RTX40 本地部署（RTX 4060 Laptop 8GB）+ BasaltDesktop
+# Basalt-RTX4060-Laptop
 
-面向 **NVIDIA GeForce RTX 4060 Laptop GPU（8 GB 显存，Ada `sm_89`）** 的本地大模型推理部署工程，包含：
+面向 **NVIDIA GeForce RTX 4060 Laptop GPU（8 GB 显存，Ada 架构 `sm_89`）** 定制的本地大模型推理引擎与桌面工作台，包含本机编译的推理引擎和 **BasaltDesktop** 桌面客户端（WPF + WebView2）。
 
-- **Basalt-RTX40 推理引擎与服务栈**（`basalt/`）
-- **BasaltDesktop 桌面控制台**（`BasaltDesktop/`，WPF + WebView2）
-- 本机模型配置、启动/停止脚本与模型下载工具（`basalt_config*.json`、`*.bat`、`*.ps1`、`tools/`）
+![BasaltDesktop 桌面版](Desktop.png)
 
-更详细的本机部署说明、模型适配、更新记录请看 [README-部署说明.md](README-部署说明.md)。
+## 核心特性
 
----
+- **RTX 4060 Laptop 专属引擎**：以 `CMAKE_CUDA_ARCHITECTURES=89` 针对本卡架构编译，针对 8GB 小显存与混合核 CPU 的 MoE 专家驻留、KV 量化与调度做专属适配和优化。
+- **模型工作台**：
+  - 列表支持「全部 / 已安装 / 按下载量 / 按最新 / 按星标」切换，以及从 Hugging Face 实时动态归纳的「模型家族」筛选。
+  - 支持本机已安装模型扫描与下载目录交叉校验，不漏收本地模型。
+  - 每个量化版本给出本机 8GB 显存适配评估（能否运行、显存/内存占用、预计速度、质量档位），并支持与当前运行模型做横向对比。
+  - 模型介绍基于真实模型卡整理并附中文介绍。
+- **开箱即用的 OpenAI / Anthropic 兼容服务**：
+  - 监听 `0.0.0.0:8090`，提供 `/v1/chat/completions`、`/v1/messages`、`/v1/models`、`/stats`、`/metrics`、`/health`。
+  - 支持多模态图片输入（内置同源码编译的 `basalt-vision.exe`）与推测解码。
+  - 内置 API Key 鉴权，GUI 远程连接卡片一键复制局域网地址、端口、模型名与密钥。
+- **局域网与代理共存**：内置局域网代理绕过修复脚本，处理开启系统代理后局域网其他设备无法访问服务的问题；模型源在直连 `huggingface.co` 不可达时自动回退可用镜像。
 
-## 项目代码来源
+## 上游与版本号
 
-本仓库是在开源项目基础上做的本机部署与桌面端扩展，各部分来源如下：
+- 上游项目：[`FahadAlAlawi/Basalt-RTX40`](https://github.com/FahadAlAlawi/Basalt-RTX40)
+- 本项目发行版本号规则：`v<上游版本>.4060laptop`（例如上游 `v0.3.21` 对应本项目的 `v0.3.21.4060laptop`）。
 
-| 部分 | 位置 | 来源与说明 |
-|---|---|---|
-| 推理引擎服务源码（Python 服务栈、工具链、Web 控制台、文档） | `basalt/`（`serve/`、`tools/`、`docs/`、`data/` 等） | 来自 **[marcellobarile/Basalt-RTX40](https://github.com/marcellobarile/Basalt-RTX40)** 的 Ada `sm_89` 维护分支，发行版 `v0.4.7-mb`（对应官方 Release 压缩包 `basalt-rtx40-v0.4.7-mb-windows-x64.zip`），本地未改动其源码。其上游依次为 **[FahadAlAlawi/Basalt-RTX40](https://github.com/FahadAlAlawi/Basalt-RTX40)**（`v0.3.20` 及更早）与最初的 **[jesdga95/basalt](https://github.com/jesdga95/basalt)**。许可证为 MIT，见 `basalt/LICENSE` 与 `basalt/THIRD_PARTY_LICENSES`。 |
-| 引擎预编译二进制（C++/CUDA） | `basalt/bin/`（`basalt.exe`、`basalt-vision.exe`、`cublas*.dll` 等） | 来自上述项目的官方 Windows x64 Release 发行包，属于编译产物/大文件，**不入库**（已在 `.gitignore` 中忽略）。 |
-| 桌面控制台（图形界面） | `BasaltDesktop/` | 本项目自行开发的 **WPF (.NET 8) + WebView2** 桌面端源码，通过本地 HTTP API 调用 Basalt 引擎，提供对话、模型商店/下载、控制台、引擎状态、日志、设置 6 个页面及多套配色主题。 |
-| 模型下载 / 基准测试脚本 | `tools/fast_download.py`、`basalt/Basalt-RTX40-offline-bench-v1.ps1` 等 | 本项目本地工具脚本；其中离线基准脚本随上游发行包附带。 |
-| 模型权重（`.basalt`） | `models/`（不入库） | 从 Hugging Face 各模型仓库下载，例如 `nokeepai/Qwen4-35B-A3B-Unbound-Basalt`（`Qwen4-35B-A3B-Unbound-NVFP4.basalt`，34.38 GB）等。模型权重版权与许可遵循各自 Hugging Face 仓库的说明，**不随本仓库分发**。 |
+## 快速开始（Release 整合包）
 
-> 简而言之：**`basalt/` 的代码与引擎来自 marcellobarile/Basalt-RTX40（上游 FahadAlAlawi/Basalt-RTX40 → jesdga95/basalt）；`BasaltDesktop/` 是本项目自建的桌面端代码；模型权重来自各 Hugging Face 模型仓库。**
+在 [Releases](https://github.com/leewheel/Basalt-RTX4060-Laptop/releases) 下载最新版本的 `Basalt-RTX4060-Laptop-<版本>-win-x64.zip`。
 
----
+**包内已内置本机编译的引擎二进制、CUDA 运行库以及预装好全部依赖的便携 Python 运行时，无需安装 Python / .NET / CUDA，也无需下载任何其他组件。**
 
-## 目录结构
+1. 将 zip 解压到本地目录（建议路径简短，例如 `D:\Basalt4060Laptop`）。
+2. 把 `.basalt` 模型文件放到包内 `models\` 目录下的子文件夹中（也可以在 GUI「模型」页在线挑选下载模型权重）。
+3. 双击 `启动图形界面.bat`（或直接运行 `BasaltDesktop\app\BasaltDesktop.exe`），在 GUI 中选择模型并点击「启动引擎」。
 
-```
-.
-├─ basalt/                     Basalt-RTX40 v0.4.7-mb 发行包
-│  ├─ serve/                   Python 推理服务源码（OpenAI/Anthropic 兼容 API + Web 控制台）
-│  ├─ tools/                   模型转换/量化/验证工具源码
-│  ├─ docs/                    上游文档与模型目录 models.json
-│  ├─ data/                    profiles / draft-vocab / flags.toml 等运行数据
-│  ├─ bin/                     预编译引擎与 CUDA 运行库（.gitignore 忽略）
-│  └─ .venv/                   Python 虚拟环境（.gitignore 忽略）
-├─ BasaltDesktop/              桌面控制台源码工程（WPF net8.0-windows + WebView2）
-│  ├─ Views/ Controls/ Models/ Services/ Themes/   源码
-│  └─ app/ bin/ obj/ publish_test/                  构建/发布产物与运行数据（忽略）
-├─ models/                     模型权重目录（.gitignore 忽略）
-├─ tools/fast_download.py      分段并行下载脚本
-├─ basalt_config*.json         各模型启动配置（端口 8090）
-├─ start_basalt.bat / start_basalt_swift.bat / Stop.bat
-├─ allow_vm_firewall.bat
-├─ README.md                   本文件
-└─ README-部署说明.md           完整部署说明与更新记录
-```
+也可以使用包内 `启动服务命令行.bat` 直接以命令行方式启动服务（读取包根目录 `basalt_config.json`）。
 
----
+### 局域网访问
 
-## 快速开始
+- 本机地址：`http://127.0.0.1:8090`
+- 局域网其他设备访问：`http://<本机局域网IP>:8090/v1`
+- 如首次在局域网内连接不通，可右键以管理员身份运行包内 `开放局域网端口防火墙.bat` 放行 TCP 8090；若本机开启系统代理导致局域网访问异常，可运行 `tools\fix-proxy-lan.ps1` 添加局域网绕过规则。
 
-1. **准备引擎运行环境**（首次）
-   - 从 [marcellobarile/Basalt-RTX40 Releases](https://github.com/marcellobarile/Basalt-RTX40/releases) 获取对应发行包，将 `bin/` 与 `.venv/` 放回 `basalt/`；或运行 `basalt/Install-Basalt.bat` 按官方脚本安装依赖。
-   - 准备 `api_key.txt`（写入自定义 Bearer 密钥；该文件已被 `.gitignore` 忽略，不会提交）。
-2. **准备模型权重**
-   - 将 `.basalt` 权重放到 `models/<仓库名>/` 下，并保证 `basalt_config*.json` 中的 `models[0].model` 路径正确；也可通过桌面端「模型」页下载。
-3. **启动**
-   - 桌面端：运行 `BasaltDesktop/app/BasaltDesktop.exe`（需本地构建或发布）。
-   - 命令行：运行 `start_basalt.bat`（或 `start_basalt_swift.bat`），等待 `http://127.0.0.1:8090/health` 返回 `"loaded": true`。
-   - Web 控制台：<http://127.0.0.1:8090/>；OpenAI 兼容接口：`http://127.0.0.1:8090/v1/chat/completions`。
+## 目录说明
 
-> 当前主力配置：`Qwen4-35B-A3B-Unbound-NVFP4`（8 GB 显存下 `resident-experts: true` + `ple-io: ram`，`kv: nvfp4`，`max-context: 262144`）。
+- `BasaltDesktop/`：桌面客户端源码（WPF + WebView2）。
+- `basalt/`：推理引擎运行目录（`bin/` 为引擎二进制与 CUDA 库，`serve/` 为 API 服务层，`tools/` 为模型工具，`data/` 为运行配置数据，`docs/` 为模型指南）。
+- `tools/`：辅助脚本。
+- 详细使用说明见 [README-部署说明.md](README-部署说明.md)。
 
----
+## 许可
 
-## Git 忽略策略（防止大文件上传 GitHub）
-
-仓库根目录的 `.gitignore` 保证**模型与大文件不入库、源代码全部保留**：
-
-- **忽略**：`models/` 与所有模型权重格式（`.basalt`、`.gguf`、`.safetensors` 等）、下载临时文件（`.download.json` / `.incomplete` / `.parts`）、`basalt/.venv/`、`basalt/bin/` 预编译二进制与 CUDA DLL、`BasaltDesktop/{app,bin,obj,publish_test}/` 构建与发布产物、`__pycache__/`、`*.pyc`、日志（`*.log` / `*.err`）、压缩包、备份（`*.bak*`）、运行统计（`*.totals.json`）、本机密钥（`api_key.txt`、`.env` 等）以及桌面端运行数据（对话记录、WebView2 缓存等）。
-- **保留**：`basalt/serve/`、`basalt/tools/`、`basalt/docs/` 等 Python/前端/文档源码，`BasaltDesktop/` 下全部 `.cs` / `.xaml` / `.csproj` / 清单与资源源码，根目录配置模板、启动脚本与说明文档。
-
-> GitHub 单文件硬上限为 100 MB，模型权重通常数十 GB，因此永远不要 `git add -f` 提交 `models/`、`basalt/bin/` 或 `.venv/`；重新克隆后按上文「快速开始」重新下载/放置即可。
-
----
-
-## 许可与声明
-
-- `basalt/` 引擎与服务代码：MIT License（见 `basalt/LICENSE`、`basalt/THIRD_PARTY_LICENSES`），版权归上游作者所有。
-- `BasaltDesktop/` 桌面端代码：本项目自建。
-- 模型权重：遵循各自 Hugging Face 仓库许可证；Unbound / Heretic / Uncensored 等破限模型可能输出敏感或有害内容，请自行评估使用场景。
+引擎与服务代码遵循上游项目的 MIT License（见 `basalt/LICENSE` 与 `basalt/THIRD_PARTY_LICENSES`）。模型权重遵循各自模型发布者的许可协议。
