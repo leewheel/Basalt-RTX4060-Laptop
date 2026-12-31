@@ -64,7 +64,32 @@ public static class RecentModelService
         catch { }
     }
 
-    public static async Task<RecentFetchResult> FetchAsync(ModelDownloader downloader, List<CatalogModel> baseCatalog, CancellationToken ct = default)
+    private static string? _preferredHost;
+
+    /// <summary>按当前网络下实测更快的源优先请求；一旦某源成功就记住它，后续几十个仓库不再在慢源上逐个等超时。</summary>
+    private static async Task<string?> FetchHostOrderedTextAsync(ModelDownloader downloader, string relativePath, int timeoutSec, CancellationToken ct)
+    {
+        var hosts = ModelDownloader.HostCandidates().ToList();
+        if (_preferredHost != null && hosts.Contains(_preferredHost))
+        {
+            hosts.Remove(_preferredHost);
+            hosts.Insert(0, _preferredHost);
+        }
+        foreach (var host in hosts)
+        {
+            ct.ThrowIfCancellationRequested();
+            var fullUrl = host.TrimEnd('/') + "/" + relativePath.TrimStart('/');
+            var text = await downloader.GetOnlineTextAsync(fullUrl, timeoutSec, ct, singleUrlOnly: true).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(text))
+            {
+                _preferredHost = host;
+                return text;
+            }
+        }
+        return null;
+    }
+
+    public static async Task<RecentFetchResult> FetchAsync(ModelDownloader downloader, List<CatalogModel> baseCatalog, IProgress<string>? progress = null, CancellationToken ct = default)
     {
         var now = DateTimeOffset.UtcNow;
         var cutoff = now.Subtract(Window);
@@ -76,10 +101,14 @@ public static class RecentModelService
             "api/models?search=basalt&sort=lastModified&direction=-1&limit=100",
         };
         string? listError = null;
-        foreach (var q in queries)
+        for (int qi = 0; qi < queries.Length; qi++)
         {
-            var text = await downloader.GetOnlineTextAsync(q, 25, ct).ConfigureAwait(false);
-            if (string.IsNullOrWhiteSpace(text)) { listError = "部分 Hugging Face 搜索请求失败"; continue; }
+            var q = queries[qi];
+            progress?.Report($"正在拉取 Hugging Face 候选列表（{qi + 1}/{queries.Length}）…");
+            string? text;
+            try { text = await FetchHostOrderedTextAsync(downloader, q, 12, ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) { throw; }
+            if (string.IsNullOrWhiteSpace(text)) { listError = "部分 Hugging Face 搜索请求失败（超时或限流）"; continue; }
             try
             {
                 using var doc = JsonDocument.Parse(text);
@@ -102,9 +131,10 @@ public static class RecentModelService
             catch { listError = "Hugging Face 返回的列表格式无法解析"; }
         }
 
-        var ordered = candidates.OrderByDescending(kv => kv.Value.Updated).Take(200).ToList();
+        var ordered = candidates.OrderByDescending(kv => kv.Value.Updated).Take(120).ToList();
         var results = new List<RecentModelRecord>();
-        var gate = new SemaphoreSlim(8);
+        var gate = new SemaphoreSlim(12);
+        int doneCount = 0;
         var tasks = ordered.Select(async kv =>
         {
             await gate.WaitAsync(ct).ConfigureAwait(false);
@@ -112,18 +142,27 @@ public static class RecentModelService
             {
                 var repo = kv.Key;
                 var files = await FetchRepoBasaltFilesAsync(downloader, repo, ct).ConfigureAwait(false);
-                if (files.Count == 0) return;
-                lock (results)
+                if (files.Count > 0)
                 {
-                    results.Add(new RecentModelRecord
+                    lock (results)
                     {
-                        Repo = repo, CreatedAt = kv.Value.Created, UpdatedAt = kv.Value.Updated,
-                        Downloads = kv.Value.Downloads, Likes = kv.Value.Likes, Tags = kv.Value.Tags, Files = files,
-                    });
+                        results.Add(new RecentModelRecord
+                        {
+                            Repo = repo, CreatedAt = kv.Value.Created, UpdatedAt = kv.Value.Updated,
+                            Downloads = kv.Value.Downloads, Likes = kv.Value.Likes, Tags = kv.Value.Tags, Files = files,
+                        });
+                    }
                 }
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch { }
-            finally { gate.Release(); }
+            finally
+            {
+                gate.Release();
+                var d = Interlocked.Increment(ref doneCount);
+                if (d % 4 == 0 || d == ordered.Count)
+                    progress?.Report($"正在核验各仓库真实 .basalt 权重文件：{d}/{ordered.Count} 已检查（已确认 {results.Count} 个）…");
+            }
         });
         await Task.WhenAll(tasks).ConfigureAwait(false);
 
@@ -141,7 +180,7 @@ public static class RecentModelService
 
     private static async Task<List<RecentWeightFile>> FetchRepoBasaltFilesAsync(ModelDownloader downloader, string repo, CancellationToken ct)
     {
-        var text = await downloader.GetOnlineTextAsync($"api/models/{repo}/tree/main?recursive=true", 25, ct).ConfigureAwait(false);
+        var text = await FetchHostOrderedTextAsync(downloader, $"api/models/{repo}/tree/main?recursive=true", 10, ct).ConfigureAwait(false);
         var files = new List<RecentWeightFile>();
         if (string.IsNullOrWhiteSpace(text)) return files;
         try

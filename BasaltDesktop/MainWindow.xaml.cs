@@ -193,11 +193,17 @@ public partial class MainWindow : Window
             "settings" => "设置",
             _ => "",
         };
+        TopRefreshModelsBtn.Visibility = tag == "models" ? Visibility.Visible : Visibility.Collapsed;
         if (tag == "models") ModelsPage.OnShown();
         if (tag == "config") ConfigPage.OnShown();
         if (tag == "settings") SettingsPage.RefreshView();
         if (tag == "engine") MonitorPage.RefreshStateSection();
         if (tag == "console") ConsolePage.RefreshServerUi();
+    }
+
+    private void TopRefreshModels_Click(object sender, RoutedEventArgs e)
+    {
+        ModelsPage.TriggerManualRefresh();
     }
 
     private async Task UpdateDashboardAsync()

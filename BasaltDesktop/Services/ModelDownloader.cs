@@ -286,11 +286,12 @@ public sealed class ModelDownloader
     }
 
     /// <summary>按当前下载源顺序（自动模式 = 官方 → hf-mirror）请求一段 JSON/文本并返回，供 HF API 查询使用。</summary>
-    public async Task<string?> GetOnlineTextAsync(string relativePath, int timeoutSec = 25, CancellationToken ct = default)
+    public async Task<string?> GetOnlineTextAsync(string relativePath, int timeoutSec = 25, CancellationToken ct = default, bool singleUrlOnly = false)
     {
         var http = Http;
         string? lastErr = null;
-        foreach (var host in HostCandidates())
+        var hosts = singleUrlOnly ? new[] { "" } : HostCandidates();
+        foreach (var host in hosts)
         {
             try
             {

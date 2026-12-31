@@ -101,7 +101,30 @@
                             <TextBlock x:Name="TopVersion" Text="leewheel-RTX4060Laptop" FontSize="11.5" Foreground="{DynamicResource TextDimBrush}"/>
                         </Border>
                     </StackPanel>
-                    <TextBlock x:Name="PageTitle" Text="对话" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock x:Name="PageTitle" Text="对话" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                        <Button x:Name="TopRefreshModelsBtn" Content="⟳ 刷新模型列表" Click="TopRefreshModels_Click" Visibility="Collapsed"
+                                Margin="16,0,0,0" Padding="11,4" FontSize="12" FontWeight="SemiBold" Cursor="Hand" FocusVisualStyle="{x:Null}"
+                                Foreground="{DynamicResource TextBrush}" AutomationProperties.AutomationId="TopRefreshModelsBtn"
+                                ToolTip="立即在线刷新「全部模型」目录或「近 2 天更新」列表；若正在刷新，点击将取消当前请求并重新刷新">
+                            <Button.Template>
+                                <ControlTemplate TargetType="Button">
+                                    <Border x:Name="Bd" Background="{DynamicResource Panel2Brush}" BorderBrush="{DynamicResource BorderStrongBrush}" BorderThickness="1" CornerRadius="6" Padding="{TemplateBinding Padding}">
+                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                    </Border>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsMouseOver" Value="True">
+                                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource Panel3Brush}"/>
+                                            <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                        </Trigger>
+                                        <Trigger Property="IsPressed" Value="True">
+                                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource BtnPressBrush}"/>
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Button.Template>
+                        </Button>
+                    </StackPanel>
                 </DockPanel>
             </Border>
 

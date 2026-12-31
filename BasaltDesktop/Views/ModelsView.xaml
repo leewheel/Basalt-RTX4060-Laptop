@@ -8,6 +8,41 @@
         <Style x:Key="ModelItemStyle" TargetType="ListBoxItem" BasedOn="{StaticResource ConvItem}">
             <Setter Property="AutomationProperties.Name" Value="{Binding Name}"/>
         </Style>
+        <!-- 醒目的刷新按钮：实色底 + 明确边框 + 正文级高对比文字色，随 DynamicResource 主题实时变化 -->
+        <Style x:Key="RefreshBtnStyle" TargetType="Button">
+            <Setter Property="Background" Value="{DynamicResource Panel2Brush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource BorderStrongBrush}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="10,4"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="6" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource Panel3Brush}"/>
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource BtnPressBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.8"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
     </UserControl.Resources>
     <Grid>
         <Grid.ColumnDefinitions>
@@ -20,7 +55,7 @@
             <DockPanel>
                 <StackPanel DockPanel.Dock="Top" Margin="14,14,14,8">
                     <DockPanel>
-                        <Button x:Name="RefreshCatalogBtn" DockPanel.Dock="Right" Style="{StaticResource BtnGhost}" Content="刷新目录" Click="RefreshCatalog_Click" FontSize="12" Padding="8,4"/>
+                        <Button x:Name="RefreshCatalogBtn" DockPanel.Dock="Right" Style="{StaticResource RefreshBtnStyle}" Content="⟳ 刷新目录" Click="RefreshCatalog_Click" AutomationProperties.AutomationId="RefreshCatalogBtn"/>
                         <TextBlock x:Name="CatalogTitle" Text="模型目录" FontSize="13.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
                     </DockPanel>
                     <Border Background="{DynamicResource InputBrush}" BorderBrush="{DynamicResource InputBorderBrush}" BorderThickness="1" CornerRadius="8" Margin="0,10,0,0">
@@ -42,7 +77,7 @@
                         <RadioButton x:Name="ModeRecentRadio" Grid.Column="1" GroupName="modelListMode" Style="{StaticResource ChipRadio}"
                                      Content="近 2 天更新" Margin="5,0,0,0" Checked="ModeRecent_Checked"/>
                     </Grid>
-                    <TextBlock x:Name="RecentScopeText" Style="{StaticResource Faint}" FontSize="11" TextWrapping="Wrap" Margin="1,6,0,0" Visibility="Collapsed"
+                    <TextBlock x:Name="RecentScopeText" Foreground="{DynamicResource TextDimBrush}" FontSize="11.5" TextWrapping="Wrap" Margin="1,6,0,0" Visibility="Collapsed"
                                Text="Hugging Face 近 48 小时更新、含真实 .basalt 文件的仓库"/>
                 </StackPanel>
 

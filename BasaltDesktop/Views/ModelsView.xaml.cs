@@ -67,6 +67,9 @@ public partial class ModelsView : UserControl
     private bool _fromOnlineCache;
     private bool _recentMode;
     private bool _recentLoading;
+    private CancellationTokenSource? _recentCts;
+    private int _recentRunId;
+    private bool _catalogLoading;
     private List<RecentModelRecord> _recentModels = new();
     private DateTimeOffset _recentFetchedAt = DateTimeOffset.MinValue;
     private string _recentError = "";
@@ -187,6 +190,7 @@ public partial class ModelsView : UserControl
         _recentModels = FilterRecent48h(cachedRecent);
         RecentModelService.Register(_recentModels, _all);
         UpdateCatalogTooltip();
+        UpdateRefreshBtn();
         _timer.Start();
         RefreshDirInfo();
         RefreshListBadges(selectFirst: true);
@@ -405,8 +409,8 @@ public partial class ModelsView : UserControl
     {
         if (!_inited) return;
         _recentMode = false;
-        RefreshCatalogBtn.Content = "刷新目录";
         RecentScopeText.Visibility = Visibility.Collapsed;
+        UpdateRefreshBtn();
         RefreshListBadges(selectFirst: true);
     }
 
@@ -414,56 +418,103 @@ public partial class ModelsView : UserControl
     {
         if (!_inited) return;
         _recentMode = true;
-        RefreshCatalogBtn.Content = "刷新近期";
+        UpdateRefreshBtn();
         RecentScopeText.Visibility = Visibility.Visible;
+        if (!_recentLoading && RecentScopeText.Text.StartsWith("正在"))
+            RecentScopeText.Text = "Hugging Face 近 48 小时更新、含真实 .basalt 文件的仓库（点右上角「⟳ 刷新近期」在线更新）";
         RefreshListBadges(selectFirst: true);
-        if (_recentModels.Count == 0 || (DateTimeOffset.UtcNow - _recentFetchedAt).TotalMinutes > 20)
+        if (!_recentLoading && (_recentModels.Count == 0 || (DateTimeOffset.UtcNow - _recentFetchedAt).TotalMinutes > 20))
             _ = RefreshRecentAsync(false);
+    }
+
+    private void UpdateRefreshBtn()
+    {
+        if (RefreshCatalogBtn == null) return;
+        RefreshCatalogBtn.IsEnabled = true; // 始终可点：刷新中点击 = 取消当前并立即重刷
+        if (_recentMode)
+            RefreshCatalogBtn.Content = _recentLoading ? "⟳ 正在刷新…" : "⟳ 刷新近期";
+        else
+            RefreshCatalogBtn.Content = _catalogLoading ? "⟳ 正在刷新…" : "⟳ 刷新目录";
+        RefreshCatalogBtn.ToolTip = (_recentMode ? _recentLoading : _catalogLoading)
+            ? "正在在线刷新…点击可取消当前请求并立即重新刷新"
+            : "立即从 Hugging Face 在线刷新列表（显示实时进度）";
+    }
+
+    public void TriggerManualRefresh()
+    {
+        if (!_inited) Init();
+        if (_recentMode) _ = RefreshRecentAsync(true, restart: true);
+        else _ = RefreshCatalogOnlineSafeAsync(restart: true);
     }
 
     private async void RefreshRecent_Click()
     {
-        if (_recentLoading) return;
-        await RefreshRecentAsync(true);
+        await RefreshRecentAsync(true, restart: true);
     }
 
-    private async Task RefreshRecentAsync(bool force)
+    private async Task RefreshRecentAsync(bool force, bool restart = false)
     {
-        if (_recentLoading) return;
+        if (_recentLoading && !restart) return;
+        var runId = ++_recentRunId;
+        try { _recentCts?.Cancel(); } catch { }
+        var cts = new CancellationTokenSource();
+        _recentCts = cts;
+        using var overallCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+        overallCts.CancelAfter(TimeSpan.FromSeconds(75)); // 全局最长 75 秒硬超时，绝不无限卡「正在查询」
+
         _recentLoading = true;
         _recentError = "";
-        RefreshCatalogBtn.IsEnabled = false;
-        RefreshCatalogBtn.Content = "核验中…";
-        RecentScopeText.Text = "正在查询 Hugging Face 近 48 小时更新的 basalt 候选，并逐仓库核验真实 .basalt 权重文件…";
+        UpdateRefreshBtn();
+        RecentScopeText.Visibility = Visibility.Visible;
+        RecentScopeText.Text = "正在连接 Hugging Face，查询近 48 小时更新候选…";
         RefreshListBadges(selectFirst: _selected == null);
+
+        var progress = new Progress<string>(msg =>
+        {
+            if (runId == _recentRunId && _recentMode) RecentScopeText.Text = msg;
+        });
+
         try
         {
-            var result = await RecentModelService.FetchAsync(_downloader, _all);
+            var result = await RecentModelService.FetchAsync(_downloader, _all, progress, overallCts.Token).ConfigureAwait(true);
+            if (runId != _recentRunId) return;
             if (result.Items.Count > 0 || string.IsNullOrEmpty(result.Error))
             {
                 _recentModels = FilterRecent48h(result.Items);
                 _recentFetchedAt = result.FetchedAt;
                 RecentModelService.Register(_recentModels, _all);
-                RecentScopeText.Text = $"近 48 小时（滚动 2 天）· 已核验 {result.InspectedCount}/{result.CandidateCount} 个候选仓库，找到 {_recentModels.Count} 个含 .basalt 权重的仓库 · 上次检查 {result.FetchedAt.ToLocalTime():HH:mm:ss}";
+                RecentScopeText.Text = $"近 48 小时（滚动 2 天）· 已核验 {result.InspectedCount}/{result.CandidateCount} 个候选仓库，找到 {_recentModels.Count} 个含 .basalt 权重的仓库 · 上次检查 {DateTime.Now:HH:mm:ss}";
             }
             else
             {
                 _recentError = result.Error ?? "在线获取失败";
                 _recentModels = FilterRecent48h(_recentModels);
-                RecentScopeText.Text = $"在线刷新失败：{_recentError}；当前显示上次缓存（{_recentFetchedAt.ToLocalTime():MM-dd HH:mm}），共 {_recentModels.Count} 个。";
+                RecentScopeText.Text = $"在线刷新未完成（{_recentError}）；当前显示缓存（{_recentFetchedAt.ToLocalTime():MM-dd HH:mm}），共 {_recentModels.Count} 个。可点「⟳ 刷新近期」重试。";
             }
             if (_recentMode) RefreshListBadges(selectFirst: true);
         }
+        catch (OperationCanceledException)
+        {
+            if (runId != _recentRunId) return; // 被用户的新一次刷新取代，静默退出
+            _recentError = "在线刷新超过 75 秒未完成（网络超时或镜像限流）";
+            _recentModels = FilterRecent48h(_recentModels);
+            RecentScopeText.Text = $"本次在线刷新超时（75 秒），已停止等待并保留当前 {_recentModels.Count} 个缓存结果（缓存时间 {_recentFetchedAt.ToLocalTime():MM-dd HH:mm}）。点「⟳ 刷新近期」可重试。";
+            if (_recentMode) RefreshListBadges();
+        }
         catch (Exception ex)
         {
+            if (runId != _recentRunId) return;
             _recentError = ex.Message;
-            RecentScopeText.Text = "在线刷新失败：" + ex.Message;
+            _recentModels = FilterRecent48h(_recentModels);
+            RecentScopeText.Text = "在线刷新失败：" + ex.Message + "（当前保留缓存列表，可点「⟳ 刷新近期」重试）";
         }
         finally
         {
-            _recentLoading = false;
-            RefreshCatalogBtn.IsEnabled = true;
-            RefreshCatalogBtn.Content = _recentMode ? "刷新近期" : "刷新目录";
+            if (runId == _recentRunId)
+            {
+                _recentLoading = false;
+                UpdateRefreshBtn();
+            }
         }
     }
 
@@ -1750,12 +1801,18 @@ public partial class ModelsView : UserControl
     {
         if (_recentMode)
         {
-            await RefreshRecentAsync(true);
+            await RefreshRecentAsync(true, restart: true);
             return;
         }
-        if (!_inited) return;
-        RefreshCatalogBtn.IsEnabled = false;
-        RefreshCatalogBtn.Content = "刷新中…";
+        await RefreshCatalogOnlineSafeAsync(restart: true);
+    }
+
+    private async Task RefreshCatalogOnlineSafeAsync(bool restart = false)
+    {
+        if (_catalogLoading && !restart) return;
+        if (_catalogLoading && restart) return; // 目录接口本身最多约 40 秒，避免并发重复拉
+        _catalogLoading = true;
+        UpdateRefreshBtn();
         try
         {
             var list = await _downloader.RefreshCatalogOnlineAsync().ConfigureAwait(true);
@@ -1780,8 +1837,8 @@ public partial class ModelsView : UserControl
         }
         finally
         {
-            RefreshCatalogBtn.Content = "刷新目录";
-            RefreshCatalogBtn.IsEnabled = true;
+            _catalogLoading = false;
+            UpdateRefreshBtn();
         }
     }
 
