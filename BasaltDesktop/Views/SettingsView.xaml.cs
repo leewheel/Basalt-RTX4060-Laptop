@@ -306,6 +306,21 @@ public partial class SettingsView : UserControl
         finally { RemoteFixFwBtn.IsEnabled = true; }
     }
 
+    private async void RemoteFixProxyLan_Click(object sender, RoutedEventArgs e)
+    {
+        RemoteFixProxyLanBtn.IsEnabled = false;
+        try
+        {
+            var (ok, msg) = await LanConnectHelper.FixProxyLanCoexistAsync(RemotePortValue());
+            RemoteNetStatusText.Text = ok ? "代理与局域网共存已配置 ✓（系统代理保持开启，不影响外网代理）" : "代理共存修复未完成";
+            RemoteNetStatusText.Foreground = (System.Windows.Media.Brush)FindResource(ok ? "GreenBrush" : "WarnFgBrush");
+            ShowRemoteCopied(ok ? "代理共存修复完成 ✓" : "代理共存修复未完成");
+            MessageBox.Show(msg + "\n\n提示：若对方电脑自身也开了代理，请在对方电脑的代理绕过（NO_PROXY）里加上本机局域网地址 " + _remoteSelectedIp + "。",
+                "局域网与代理共存", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        finally { RemoteFixProxyLanBtn.IsEnabled = true; }
+    }
+
     private void CopyKey_Click(object sender, RoutedEventArgs e)
     {
         var key = AppPaths.ReadApiKey();

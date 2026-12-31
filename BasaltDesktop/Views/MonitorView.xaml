@@ -114,6 +114,7 @@
                         <StackPanel Grid.Column="2" Orientation="Horizontal">
                             <Button Style="{StaticResource BtnGhost}" Content="复制端口" Click="CopyPort_Click"/>
                             <Button x:Name="FixFirewallBtn" Style="{StaticResource BtnGhost}" Content="放行防火墙" Margin="6,0,0,0" Click="FixFirewall_Click" ToolTip="添加/启用 Windows 防火墙 TCP 端口入站允许规则（需管理员确认）"/>
+                            <Button x:Name="FixProxyLanBtn" Style="{StaticResource BtnGhost}" Content="代理共存修复" Margin="6,0,0,0" Click="FixProxyLan_Click" ToolTip="一键解决「本机开启系统代理或 TUN 后局域网连不上」：放行防火墙、局域网地址代理绕过、Clash TUN 排除私有网段"/>
                         </StackPanel>
                     </Grid>
 

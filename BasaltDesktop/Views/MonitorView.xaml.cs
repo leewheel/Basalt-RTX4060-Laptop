@@ -280,6 +280,22 @@ public partial class MonitorView : UserControl
         finally { FixFirewallBtn.IsEnabled = true; }
     }
 
+    private async void FixProxyLan_Click(object sender, RoutedEventArgs e)
+    {
+        int port = CurrentPortValue();
+        FixProxyLanBtn.IsEnabled = false;
+        try
+        {
+            ShowApiCopied(" 正在修复代理与局域网共存…");
+            var (ok, msg) = await LanConnectHelper.FixProxyLanCoexistAsync(port);
+            LanNetStatusText.Text = ok ? "代理共存已配置 ✓（代理保持开启）" : "代理共存修复未完成";
+            LanNetStatusText.Foreground = ok ? (Brush)FindResource("GreenBrush") : (Brush)FindResource("WarnFgBrush");
+            MessageBox.Show(msg + "\n\n提示：若对方电脑自身也开了代理，请在对方电脑的代理绕过（NO_PROXY）里加上本机局域网地址 " + _selectedLanIp + "。",
+                "局域网与代理共存", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        finally { FixProxyLanBtn.IsEnabled = true; }
+    }
+
     private void CopyApiKey_Click(object sender, RoutedEventArgs e) => TryCopy(AppPaths.ReadApiKey(), " API Key");
 
     private void CopyCurl_Click(object sender, RoutedEventArgs e)

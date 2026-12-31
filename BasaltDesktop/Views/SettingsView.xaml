@@ -227,6 +227,7 @@
                         <Button Style="{StaticResource BtnGhost}" Content="复制 Python 示例" Click="CopyRemotePy_Click" Margin="0,0,8,6"/>
                         <Button x:Name="RemoteEnableLanBtn" Style="{StaticResource BtnGhost}" Content="开启局域网监听 (0.0.0.0)" Visibility="Collapsed" Click="RemoteEnableLan_Click" Margin="0,0,8,6"/>
                         <Button x:Name="RemoteFixFwBtn" Style="{StaticResource BtnGhost}" Content="放行防火墙端口" Click="RemoteFixFw_Click" Margin="0,0,8,6"/>
+                        <Button x:Name="RemoteFixProxyLanBtn" Style="{StaticResource BtnGhost}" Content="代理共存修复" Click="RemoteFixProxyLan_Click" Margin="0,0,8,6" ToolTip="一键解决「本机开启系统代理或 TUN 后局域网连不上」：放行防火墙、局域网地址代理绕过、Clash TUN 排除私有网段"/>
                         <TextBlock x:Name="RemoteCopiedText" Foreground="{DynamicResource GreenBrush}" FontSize="12.5" VerticalAlignment="Center" Margin="6,0,0,6"/>
                     </WrapPanel>
 

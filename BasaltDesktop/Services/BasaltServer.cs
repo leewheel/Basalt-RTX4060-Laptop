@@ -125,38 +125,41 @@ public sealed class BasaltServer : IDisposable
             return;
         }
 
-        var psi = new ProcessStartInfo(AppPaths.ExePath)
+        // 独立日志文件 + 脱离 GUI 管道的启动方式：即使 GUI 被强制关闭/崩溃，也不会弄断 serve 的日志管道导致请求崩溃。
+        string logDir = Path.Combine(AppPaths.RootDir, "logs");
+        Directory.CreateDirectory(logDir);
+        string stdoutFile = Path.Combine(logDir, "gui-serve-stdout.log");
+        string stderrFile = Path.Combine(logDir, "gui-serve-stderr.log");
+        string scriptPath = Path.Combine(logDir, "run-gui-serve.cmd");
+        string apiKeyArg = File.Exists(AppPaths.ApiKeyFile) ? $" --api-key-file \"{AppPaths.ApiKeyFile}\"" : "";
+        var sbCmd = new StringBuilder()
+            .AppendLine("@echo off")
+            .AppendLine($"\"{AppPaths.ExePath}\" serve --config \"{cfg.FullPath}\"{apiKeyArg} 1>>\"{stdoutFile}\" 2>>\"{stderrFile}\"");
+        File.WriteAllText(scriptPath, sbCmd.ToString(), new UTF8Encoding(false));
+        try { File.WriteAllText(stdoutFile, ""); File.WriteAllText(stderrFile, ""); } catch { }
+        _stdoutLogFile = stdoutFile;
+        _stderrLogFile = stderrFile;
+        _stdoutLogPos = 0;
+        _stderrLogPos = 0;
+
+        var psi = new ProcessStartInfo("cmd.exe")
         {
             WorkingDirectory = AppPaths.RootDir,
             UseShellExecute = false,
             CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            StandardOutputEncoding = Encoding.UTF8,
-            StandardErrorEncoding = Encoding.UTF8,
         };
-        psi.ArgumentList.Add("serve");
-        psi.ArgumentList.Add("--config");
-        psi.ArgumentList.Add(cfg.FullPath);
-        if (File.Exists(AppPaths.ApiKeyFile))
-        {
-            psi.ArgumentList.Add("--api-key-file");
-            psi.ArgumentList.Add(AppPaths.ApiKeyFile);
-        }
+        psi.ArgumentList.Add("/c");
+        psi.ArgumentList.Add(scriptPath);
 
         try
         {
             var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
-            proc.OutputDataReceived += (_, e) => { if (e.Data != null) AddLog(e.Data); };
-            proc.ErrorDataReceived += (_, e) => { if (e.Data != null) AddLog("[stderr] " + e.Data); };
             proc.Exited += (_, _) => OnProcessExited(proc);
 
             lock (_gate) { _proc = proc; }
             External = false;
             Health = null;
             proc.Start();
-            proc.BeginOutputReadLine();
-            proc.BeginErrorReadLine();
             UpdateState(EngineState.Starting, "正在启动引擎进程…");
             StartPolling();
         }
@@ -204,6 +207,9 @@ public sealed class BasaltServer : IDisposable
         Process? proc;
         lock (_gate) proc = _proc;
 
+        TailServeLog(_stdoutLogFile, ref _stdoutLogPos);
+        TailServeLog(_stderrLogFile, ref _stderrLogPos, "[stderr] ");
+
         if (h != null && h.Ok)
         {
             bool healthChanged = Health == null || Health.Loaded != h.Loaded || Health.Loading != h.Loading ||
@@ -240,6 +246,30 @@ public sealed class BasaltServer : IDisposable
                 _pollCts?.Cancel();
             }
         }
+    }
+
+    private string? _stdoutLogFile, _stderrLogFile;
+    private long _stdoutLogPos, _stderrLogPos;
+
+    private void TailServeLog(string? path, ref long pos, string prefix = "")
+    {
+        if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (fs.Length < pos) pos = 0;
+            fs.Seek(pos, SeekOrigin.Begin);
+            using var sr = new StreamReader(fs, Encoding.UTF8, true, 4096, leaveOpen: true);
+            string? line;
+            int count = 0;
+            while ((line = sr.ReadLine()) != null && count < 300)
+            {
+                if (line.Length > 0) AddLog(prefix + line);
+                count++;
+            }
+            pos = fs.Position;
+        }
+        catch { }
     }
 
     public async Task StopAsync()
@@ -310,7 +340,7 @@ public sealed class BasaltServer : IDisposable
         {
             try
             {
-                if (!proc.HasExited) proc.Kill(entireProcessTree: true);
+                if (App.Settings.StopServerOnExit && !proc.HasExited) proc.Kill(entireProcessTree: true);
             }
             catch { }
             try { proc.Dispose(); } catch { }
