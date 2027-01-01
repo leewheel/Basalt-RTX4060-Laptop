@@ -1,3 +1,2 @@
-d667b28342fcf44b818dcedc6cfdb118e3568fd017af5c27af3e36e9dffb0ce4  Basalt-RTX4060-Laptop-v0.3.21.4060laptop-win-x64.zip
+5964ee397a697a4a37f976548a9b4b0c396e8e11cecd46bd8fbfa3e26e4cbfb1  Basalt-RTX4060-Laptop-v0.3.21.4060laptop-win-x64.zip
 563fe8e434f12dc6f56a279a61f119d4664706e1ba88002bd9ee4822195635c8  engine-4060laptop-changes.patch
-
