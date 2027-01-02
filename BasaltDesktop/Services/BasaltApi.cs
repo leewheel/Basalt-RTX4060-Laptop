@@ -54,9 +54,9 @@ public sealed class BasaltApi
 
     public BasaltApi()
     {
-        _quick = new HttpClient(new SocketsHttpHandler { UseProxy = false, ConnectTimeout = TimeSpan.FromMilliseconds(900), PooledConnectionLifetime = TimeSpan.FromMinutes(2) })
+        _quick = new HttpClient(new SocketsHttpHandler { UseProxy = false, ConnectTimeout = TimeSpan.FromSeconds(2), PooledConnectionLifetime = TimeSpan.FromMinutes(2) })
         {
-            Timeout = TimeSpan.FromSeconds(2.5),
+            Timeout = TimeSpan.FromSeconds(6),
         };
         _ctrl = new HttpClient(new SocketsHttpHandler { UseProxy = false, ConnectTimeout = TimeSpan.FromSeconds(2), PooledConnectionLifetime = TimeSpan.FromMinutes(2) })
         {

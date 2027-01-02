@@ -32,16 +32,18 @@ public partial class MonitorView : UserControl
             {
                 _subscribed = true;
                 App.Server.StateChanged += OnServerStateChanged;
+                UpstreamUpdateService.Changed += OnUpstreamChanged;
             }
             UpdateConfigText();
             RefreshStateSection();
+            RefreshUpstreamCard();
             _timer.Start();
             _pulse.Start();
             _ = RefreshLiveAsync();
         };
         IsVisibleChanged += (_, _) =>
         {
-            if (IsVisible) { App.ReloadConfigs(); UpdateConfigText(); RefreshStateSection(); _ = RefreshLiveAsync(); }
+            if (IsVisible) { App.ReloadConfigs(); UpdateConfigText(); RefreshStateSection(); RefreshUpstreamCard(); _ = RefreshLiveAsync(); }
         };
         // 下载完成时如果停在引擎页，也及时把新模型放进配置下拉
         App.Downloader.TaskCompleted += _ => Dispatcher.BeginInvoke(new Action(() =>
@@ -107,6 +109,110 @@ public partial class MonitorView : UserControl
     public void NotifyVersionChanged() => RefreshStateSection();
 
     private Brush Res(string key) => (Brush)FindResource(key);
+
+    private void OnUpstreamChanged()
+    {
+        try { Dispatcher.BeginInvoke(new Action(RefreshUpstreamCard)); } catch { }
+    }
+
+    public void RefreshUpstreamCard()
+    {
+        if (UpstreamCard == null || !IsLoaded) return;
+        try
+        {
+            var s = UpstreamUpdateService.Current;
+            bool busy = UpstreamUpdateService.IsChecking;
+            bool hasErr = !string.IsNullOrEmpty(s.Error) && !s.HasUpdate;
+
+            if (s.HasUpdate)
+            {
+                UpstreamCard.BorderBrush = new SolidColorBrush(System.Windows.Media.Color.FromRgb(0xD2, 0x99, 0x22));
+                UpstreamCard.BorderThickness = new Thickness(1.5);
+                UpdBadge.Background = new SolidColorBrush(System.Windows.Media.Color.FromRgb(0x2A, 0x1C, 0x10));
+                UpdBadgeText.Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(0xFF, 0xB0, 0x20));
+                UpdBadgeText.Text = s.AheadCount > 1 ? $"↑ 有 {s.AheadCount} 个新提交" : "↑ 有新提交";
+            }
+            else
+            {
+                UpstreamCard.BorderThickness = new Thickness(1);
+                UpstreamCard.ClearValue(Border.BorderBrushProperty);
+                UpdBadge.Background = Res("Panel2Brush");
+                UpdBadgeText.Foreground = hasErr ? Res("YellowBrush") : Res("GreenBrush");
+                UpdBadgeText.Text = busy ? "正在检查…" : (hasErr ? "检查未成功" : (s.CheckedAt == default ? "尚未检查" : "✓ 已是最新"));
+            }
+
+            string baseText = $"本地已合并基线：{s.LocalShortSha}（目录 {UpstreamUpdateService.LocalUpstreamDir}）";
+            string remoteText = string.IsNullOrEmpty(s.RemoteShortSha) ? "" : $"   ·   上游最新：{s.RemoteShortSha}";
+            string latestLine = string.IsNullOrEmpty(s.LatestTitle) ? "" : $"\n最新提交：{s.LatestTitle}" + (s.LatestDateText.Length > 0 ? $"（{s.LatestDateText}）" : "");
+            string stateLine = s.HasUpdate
+                ? $"上游有 {s.AheadCount} 个提交尚未合并到本地。\n"
+                : (s.CheckedAt == default ? "正在准备首次检查上游最新提交…\n" : "当前本地基线与上游最新提交一致（无待合并新提交）。\n");
+            UpdSummaryText.Text = baseText + remoteText + "\n" + stateLine + latestLine.TrimStart('\n') + "\n" + s.CheckedText +
+                                  (!string.IsNullOrEmpty(s.Error) ? $"\n提示：{s.Error}" : "");
+
+            UpstreamCommitsPanel.Children.Clear();
+            if (s.HasUpdate && s.RecentNewCommits.Count > 0)
+            {
+                var head = new TextBlock
+                {
+                    Text = $"最近 {Math.Min(s.RecentNewCommits.Count, s.AheadCount)} 条新提交（新 → 旧）：",
+                    Foreground = Res("TextDimBrush"),
+                    FontSize = 12,
+                    FontWeight = FontWeights.SemiBold,
+                    Margin = new Thickness(0, 4, 0, 4),
+                };
+                UpstreamCommitsPanel.Children.Add(head);
+                foreach (var c in s.RecentNewCommits.Take(10))
+                {
+                    var sp = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 2, 0, 2) };
+                    sp.Children.Add(new TextBlock { Text = c.ShortSha, FontFamily = new FontFamily("Consolas"), Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(0xFF, 0xB0, 0x20)), FontSize = 12, Width = 56 });
+                    sp.Children.Add(new TextBlock { Text = c.DateText, Foreground = Res("TextDimBrush"), FontSize = 12, Width = 86 });
+                    sp.Children.Add(new TextBlock { Text = c.Title, Foreground = Res("TextBrush"), FontSize = 12.3, TextWrapping = TextWrapping.Wrap });
+                    UpstreamCommitsPanel.Children.Add(sp);
+                    if (!string.IsNullOrWhiteSpace(c.Body))
+                    {
+                        UpstreamCommitsPanel.Children.Add(new TextBlock
+                        {
+                            Text = c.Body,
+                            Foreground = Res("TextDimBrush"),
+                            FontSize = 11.5,
+                            LineHeight = 16.5,
+                            TextWrapping = TextWrapping.Wrap,
+                            Margin = new Thickness(142, 0, 0, 3),
+                        });
+                    }
+                }
+            }
+
+            UpdCheckBtn.IsEnabled = !busy;
+            UpdCheckBtn.Content = busy ? "正在检查…" : "立即检查";
+            UpdOpenDirBtn.IsEnabled = Directory.Exists(UpstreamUpdateService.LocalUpstreamDir);
+            UpdHintText.Text = "数据来源：https://github.com/FahadAlAlawi/Basalt-RTX40（main 分支，对比本地 Basalt40-Origin\\Basalt-RTX40 的 HEAD）。有更新时顶栏会同步显示橙色提醒徽标；提示仅作通知，不会自动修改或合并你的代码。自动检查频率：每 30 分钟一次。";
+        }
+        catch { }
+    }
+
+    private async void UpstreamCheck_Click(object sender, RoutedEventArgs e)
+    {
+        RefreshUpstreamCard();
+        await UpstreamUpdateService.CheckAsync(true);
+    }
+
+    private void UpstreamOpenGitHub_Click(object sender, RoutedEventArgs e)
+    {
+        try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(UpstreamUpdateService.RepoWebUrl + "/commits/main") { UseShellExecute = true }); } catch { }
+    }
+
+    private void UpstreamOpenFolder_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            string dir = UpstreamUpdateService.LocalUpstreamDir;
+            if (Directory.Exists(dir))
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $"\"{dir}\"") { UseShellExecute = false });
+        }
+        catch { }
+    }
 
     private void UpdateConfigText()
     {

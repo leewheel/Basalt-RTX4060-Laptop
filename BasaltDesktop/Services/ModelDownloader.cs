@@ -17,6 +17,9 @@ public sealed class DownloadTask
     public string FileName { get; set; } = "";
     public string TargetPath { get; set; } = "";
     public string ModelId { get; set; } = "";
+    public string? UpdateFinalPath { get; set; }   // 非空表示这是「模型更新」任务：先下到此 TargetPath，完成后原子替换到 UpdateFinalPath
+    public string? RemoteRelPath { get; set; }     // 仓库内相对路径（可能含子目录，如下载 URL 拼接用）
+    public string? RemoteOid { get; set; }         // 远程权重指纹（LFS sha256），下载完成后写入来源清单
 
     public long Total { get; set; }            // 0 = 未知
     public long Done { get; set; }
@@ -24,6 +27,7 @@ public sealed class DownloadTask
     public DlState State { get; set; } = DlState.Queued;
     public string? Error { get; set; }
     public bool CancelRequested { get; set; }
+    public bool PendingManualReplace { get; set; }  // 更新包已下载完但旧文件正被引擎占用、暂未替换
 
     internal CancellationTokenSource? Cts;
     internal volatile bool Busy;
@@ -52,6 +56,9 @@ public sealed class ModelDownloader
     private sealed class SidecarData
     {
         public string repo { get; set; } = "";
+        public string? remotePath { get; set; }
+        public string? updateFinal { get; set; }
+        public string? remoteOid { get; set; }
         public long total { get; set; }
         public bool single { get; set; }
         public long[][] segs { get; set; } = Array.Empty<long[]>();
@@ -141,6 +148,34 @@ public sealed class ModelDownloader
 
     /// <summary>设置里的代理被修改后调用；旧 HttpClient 不主动 Dispose，避免打断进行中的下载。</summary>
     public void RebuildHttpClient() { lock (_gate) { _http = null; _httpKey = ""; } }
+
+    /// <summary>向 HF API 发送 POST JSON（用于 paths-info 批量查询文件 lfs sha256 与 lastCommit），按当前下载源顺序自动回退镜像。</summary>
+    public async Task<string?> PostOnlineJsonAsync(string relativePath, string jsonBody, int timeoutSec = 20, CancellationToken ct = default)
+    {
+        var http = Http;
+        foreach (var host in HostCandidates())
+        {
+            try
+            {
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                cts.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
+                var url = relativePath.StartsWith("http", StringComparison.OrdinalIgnoreCase)
+                    ? relativePath
+                    : host.TrimEnd('/') + "/" + relativePath.TrimStart('/');
+                using var req = new HttpRequestMessage(HttpMethod.Post, url)
+                {
+                    Content = new StringContent(jsonBody, Encoding.UTF8, "application/json"),
+                };
+                req.Headers.TryAddWithoutValidation("User-Agent", "BasaltDesktop/1.0");
+                using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseContentRead, cts.Token).ConfigureAwait(false);
+                if (!resp.IsSuccessStatusCode) continue;
+                return await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return null; }
+            catch { /* 尝试下一个源 */ }
+        }
+        return null;
+    }
 
     // ============================================================ 大小缓存 / 仓库文件列表
 
@@ -383,6 +418,28 @@ public sealed class ModelDownloader
         var folder = Path.Combine(AppPaths.ModelsDir, RepoFolder(repo));
         Directory.CreateDirectory(folder);
         var target = Path.Combine(folder, file);
+        return StartCore(repo, file, modelId, target, updateFinalPath: null, remoteOid: null);
+    }
+
+    /// <summary>启动「模型更新」下载：先下载到 finalLocalPath + ".new"（支持断点续传，不破坏旧模型），下完后自动安全替换。</summary>
+    public DownloadTask StartUpdate(string repo, string remotePath, string finalLocalPath, string remoteOid)
+    {
+        string folder = System.IO.Path.GetDirectoryName(finalLocalPath) ?? Path.Combine(AppPaths.ModelsDir, RepoFolder(repo));
+        Directory.CreateDirectory(folder);
+        string tempTarget = finalLocalPath + ".new";
+        return StartCore(repo, remotePath, "update:" + finalLocalPath, tempTarget, finalLocalPath, remoteOid);
+    }
+
+    /// <summary>查找针对某个本地已安装文件的进行中/可恢复更新任务。</summary>
+    public DownloadTask? FindUpdateTask(string finalLocalPath)
+    {
+        lock (_gate) return _tasks.FirstOrDefault(t => t.UpdateFinalPath != null &&
+            t.UpdateFinalPath.Equals(finalLocalPath, StringComparison.OrdinalIgnoreCase) &&
+            t.State is DlState.Running or DlState.Paused or DlState.Queued or DlState.Error);
+    }
+
+    private DownloadTask StartCore(string repo, string file, string modelId, string target, string? updateFinalPath, string? remoteOid)
+    {
         DownloadTask? existing;
         lock (_gate) existing = _tasks.FirstOrDefault(t => t.TargetPath.Equals(target, StringComparison.OrdinalIgnoreCase) && t.State is DlState.Paused or DlState.Error or DlState.Running or DlState.Queued);
         if (existing != null)
@@ -390,7 +447,17 @@ public sealed class ModelDownloader
             Resume(existing);
             return existing;
         }
-        var t = new DownloadTask { Repo = repo, FileName = file, TargetPath = target, ModelId = modelId };
+        string dispName = updateFinalPath != null ? System.IO.Path.GetFileName(updateFinalPath) : file;
+        var t = new DownloadTask
+        {
+            Repo = repo,
+            FileName = dispName,
+            RemoteRelPath = file.Replace('\\', '/'),
+            TargetPath = target,
+            ModelId = modelId,
+            UpdateFinalPath = updateFinalPath,
+            RemoteOid = remoteOid,
+        };
         lock (_gate) _tasks.Insert(0, t);
         _ = RunAsync(t);
         return t;
@@ -471,7 +538,10 @@ public sealed class ModelDownloader
                 var t = new DownloadTask
                 {
                     Repo = d.repo,
-                    FileName = Path.GetFileName(target),
+                    FileName = Path.GetFileName(target.EndsWith(".new", StringComparison.OrdinalIgnoreCase) ? target[..^4] : target),
+                    RemoteRelPath = string.IsNullOrWhiteSpace(d.remotePath) ? Path.GetFileName(target) : d.remotePath,
+                    UpdateFinalPath = d.updateFinal,
+                    RemoteOid = d.remoteOid,
                     TargetPath = target,
                     Total = d.total,
                     Done = segs.Sum(s => s.Pos),
@@ -495,7 +565,8 @@ public sealed class ModelDownloader
         foreach (var host in HostCandidates())
         {
             // 仓库内子目录（如 CreeJee、bleachht 的 IQ3_S/xxx.basalt）要按路径分段转义，不能把 '/' 转成 %2F
-            string rel = string.Join("/", t.FileName.Split('/').Select(Uri.EscapeDataString));
+            string srcRel = t.RemoteRelPath ?? t.FileName;
+            string rel = string.Join("/", srcRel.Split('/').Select(Uri.EscapeDataString));
             var url = $"{host}/{t.Repo}/resolve/main/{rel}";
             try
             {
@@ -603,6 +674,9 @@ public sealed class ModelDownloader
             var d = new SidecarData
             {
                 repo = t.Repo,
+                remotePath = t.RemoteRelPath,
+                updateFinal = t.UpdateFinalPath,
+                remoteOid = t.RemoteOid,
                 total = t.Total,
                 single = t.SingleStream,
                 segs = segs.Select(s => new[] { s.Start, s.End, Volatile.Read(ref s.Pos) }).ToArray(),
@@ -680,10 +754,36 @@ public sealed class ModelDownloader
             try { File.Delete(SidecarPath(t)); } catch { }
             t.Total = got;
             t.Done = got;
-            t.State = DlState.Done;
             t.SpeedBps = 0;
-            t.Error = null;
-            completed = true;
+            if (t.UpdateFinalPath != null)
+            {
+                // 更新包下载完成：安全替换旧模型（占用时询问是否停止引擎）
+                bool replaced = await ApplyPendingUpdateCoreAsync(t.TargetPath, t.UpdateFinalPath, t.Repo, t.RemoteRelPath ?? t.FileName, t.RemoteOid ?? "", askToStopEngine: true).ConfigureAwait(false);
+                if (replaced)
+                {
+                    t.TargetPath = t.UpdateFinalPath;
+                    t.UpdateFinalPath = null;
+                    t.State = DlState.Done;
+                    t.Error = null;
+                    t.PendingManualReplace = false;
+                    completed = true;
+                }
+                else
+                {
+                    t.PendingManualReplace = true;
+                    t.State = DlState.Done;
+                    t.Error = "新版本已下载（保留为 .new 文件，旧模型仍在原处）";
+                    completed = false;
+                    RaiseChanged();
+                }
+            }
+            else
+            {
+                t.State = DlState.Done;
+                t.Error = null;
+                completed = true;
+                _ = RecordNormalDownloadOriginAsync(t.Repo, t.RemoteRelPath ?? t.FileName, t.TargetPath);
+            }
         }
         catch (OperationCanceledException)
         {
@@ -709,6 +809,102 @@ public sealed class ModelDownloader
             RaiseChanged();
             if (completed) { try { TaskCompleted?.Invoke(t); } catch { } }
         }
+    }
+
+    /// <summary>对已经下载好但尚未替换的 .new 文件执行替换（供更新卡片上的「立即替换」按钮调用，不会重复下载）。</summary>
+    public async Task<bool> ApplyPendingUpdateNowAsync(string finalLocalPath, string repo, string remotePath, string remoteOid)
+    {
+        bool ok = await ApplyPendingUpdateCoreAsync(finalLocalPath + ".new", finalLocalPath, repo, remotePath, remoteOid, askToStopEngine: true).ConfigureAwait(false);
+        if (ok)
+        {
+            foreach (var t in Tasks.Where(x => x.PendingManualReplace && x.UpdateFinalPath != null && x.UpdateFinalPath.Equals(finalLocalPath, StringComparison.OrdinalIgnoreCase)))
+            {
+                t.PendingManualReplace = false;
+                t.UpdateFinalPath = null;
+                t.TargetPath = finalLocalPath;
+                t.Error = null;
+            }
+            RaiseChanged();
+        }
+        return ok;
+    }
+
+    private static async Task<bool> ApplyPendingUpdateCoreAsync(string newPath, string finalPath, string repo, string remotePath, string remoteOid, bool askToStopEngine)
+    {
+        if (!File.Exists(newPath)) return false;
+
+        try { File.Move(newPath, finalPath, true); RecordAndReturn(repo, remotePath, remoteOid, finalPath); return true; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+
+        if (!askToStopEngine || App.Current == null) return false;
+
+        bool userAgreed = await App.Current.Dispatcher.InvokeAsync(() =>
+        {
+            var r = System.Windows.MessageBox.Show(
+                $"新版本已下载完成！\n\n但旧模型文件当前正被运行中的引擎占用，无法直接覆盖：\n{finalPath}\n\n点击「是」：先自动停止引擎并立即替换为新版（替换后可在「引擎」页重新启动加载新版）。\n点击「否」：暂不替换，新版本保留在同目录的 .new 文件中，稍后可在模型页一键替换（不会重复下载）。",
+                "模型更新 · 替换确认", System.Windows.MessageBoxButton.YesNo, System.Windows.MessageBoxImage.Question);
+            return r == System.Windows.MessageBoxResult.Yes;
+        }).Task.ConfigureAwait(false);
+        if (!userAgreed) return false;
+
+        try
+        {
+            if (App.Server != null) await App.Server.StopAsync().ConfigureAwait(false);
+        }
+        catch { }
+
+        for (int attempt = 0; attempt < 6; attempt++)
+        {
+            await Task.Delay(2000).ConfigureAwait(false);
+            try
+            {
+                File.Move(newPath, finalPath, true);
+                RecordAndReturn(repo, remotePath, remoteOid, finalPath);
+                await App.Current.Dispatcher.InvokeAsync(() =>
+                    System.Windows.MessageBox.Show("已成功替换为最新版本模型！\n\n可到「引擎」页点击「启动」加载新版权重。", "模型更新完成", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Information));
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+
+        await App.Current.Dispatcher.InvokeAsync(() =>
+            System.Windows.MessageBox.Show($"替换仍未成功（文件仍被其他程序占用）：\n{finalPath}\n\n新版文件已保存在：\n{newPath}\n\n关闭占用该文件的程序后，可在模型详情页点击「立即替换已下载新版」。", "模型更新 · 稍后替换", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Warning));
+        return false;
+    }
+
+    private static void RecordAndReturn(string repo, string remotePath, string remoteOid, string finalPath)
+    {
+        long len = 0; try { len = new FileInfo(finalPath).Length; } catch { }
+        ModelUpdateService.RecordOrigin(finalPath, repo, remotePath, remoteOid, len);
+    }
+
+    private static async Task RecordNormalDownloadOriginAsync(string repo, string remotePath, string localPath)
+    {
+        try
+        {
+            if (!File.Exists(localPath)) return;
+            // 延迟几秒让文件句柄完全释放、磁盘落盘完成，再查询远程 LFS oid 存档
+            await Task.Delay(3000).ConfigureAwait(false);
+            string body = JsonSerializer.Serialize(new { paths = new[] { remotePath }, expand = true });
+            // 使用独立短超时的实例查询，避免影响主下载器
+            var tmp = new ModelDownloader();
+            string? json = await tmp.PostOnlineJsonAsync($"api/models/{repo}/paths-info/main", body, 15).ConfigureAwait(false);
+            string oid = "";
+            long size = 0; try { size = new FileInfo(localPath).Length; } catch { }
+            if (!string.IsNullOrWhiteSpace(json))
+            {
+                using var doc = JsonDocument.Parse(json);
+                if (doc.RootElement.ValueKind == JsonValueKind.Array && doc.RootElement.GetArrayLength() > 0)
+                {
+                    var e = doc.RootElement[0];
+                    if (e.TryGetProperty("lfs", out var le) && le.ValueKind == JsonValueKind.Object && le.TryGetProperty("oid", out var lo))
+                        oid = lo.GetString() ?? "";
+                    if (string.IsNullOrEmpty(oid) && e.TryGetProperty("oid", out var to)) oid = to.GetString() ?? "";
+                }
+            }
+            ModelUpdateService.RecordOrigin(localPath, repo, remotePath, oid, size);
+        }
+        catch { }
     }
 
     private async Task MonitorAsync(DownloadTask t, List<Seg> segs, CancellationToken ct)

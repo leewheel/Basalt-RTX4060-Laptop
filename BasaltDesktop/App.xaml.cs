@@ -66,12 +66,13 @@ public partial class App : Application
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        // 在创建任何窗口之前固定 AppUserModelID 并释放外置 app.ico，确保任务栏图标稳定指向正确图标文件
+        Services.AppIconService.Initialize();
 
         _mutex = new Mutex(true, @"Local\BasaltDesktop_SingleInstance", out bool created);
         if (!created)
         {
-            MessageBox.Show("Basalt 桌面已经在运行了。", "Basalt 桌面", MessageBoxButton.OK, MessageBoxImage.Information);
-            Shutdown(0);
+            MessageBox.Show("Basalt 桌面已经在运行了。", "Basalt 桌面", MessageBoxButton.OK, MessageBoxImage.Information);            Shutdown(0);
             return;
         }
 
@@ -108,6 +109,14 @@ public partial class App : Application
         var win = new MainWindow();
         MainWindow = win;
         win.Show();
+
+        // 后台自动检测：1) 上游 FahadAlAlawi/Basalt-RTX40 新提交；2) 已下载模型在 Hugging Face 上的权重更新
+        UpstreamUpdateService.StartAuto();
+        ModelUpdateService.Start(Downloader, () =>
+        {
+            var (models, _) = ModelCatalog.Load();
+            return models;
+        });
 
         await Server.ProbeVersionAsync();
         win.NotifyVersionChanged();

@@ -11,6 +11,8 @@ public sealed class BasaltServer : IDisposable
     private readonly BasaltApi _api;
     private Process? _proc;
     private CancellationTokenSource? _pollCts;
+    private int _healthFailCount;
+    private volatile bool _manualStop;
     private readonly object _gate = new();
     private readonly List<string> _log = new();
     private const int MaxLogLines = 5000;
@@ -103,6 +105,8 @@ public sealed class BasaltServer : IDisposable
 
     public async Task StartAsync(ConfigOption cfg)
     {
+        _manualStop = false;
+        _healthFailCount = 0;
         if (State is EngineState.Starting or EngineState.Loading or EngineState.Ready or EngineState.Stopping) return;
         CurrentConfig = cfg;
         _api.Port = cfg.Port;
@@ -202,8 +206,10 @@ public sealed class BasaltServer : IDisposable
 
     private async Task PollOnceAsync(CancellationToken ct)
     {
-        if (State is EngineState.Stopping or EngineState.Stopped) return;
+        if (State is EngineState.Stopping || _manualStop) return;
         var h = await _api.GetHealthAsync(ct).ConfigureAwait(false);
+        if (_manualStop || ct.IsCancellationRequested) return;
+
         Process? proc;
         lock (_gate) proc = _proc;
 
@@ -212,39 +218,46 @@ public sealed class BasaltServer : IDisposable
 
         if (h != null && h.Ok)
         {
+            // 一旦端口恢复健康立即自愈（哪怕之前短暂进入过 Error/Stopped 状态）
+            _healthFailCount = 0;
             bool healthChanged = Health == null || Health.Loaded != h.Loaded || Health.Loading != h.Loading ||
                                  Health.Model != h.Model || Health.Percent != h.Percent || Health.MaxContext != h.MaxContext;
             Health = h;
             if (h.Loaded) UpdateState(EngineState.Ready, "", healthChanged);
             else if (h.Loading) UpdateState(EngineState.Loading, h.Percent is double pc ? $"正在加载模型 {pc:0}%" : "正在加载模型…", healthChanged);
             else UpdateState(EngineState.Starting, "服务已监听，等待模型加载…", healthChanged);
+            return;
+        }
+
+        // 单次或短时超时绝不判死：连续失败达到阈值（约 30 秒）才提示异常，且永不取消后台轮询
+        _healthFailCount++;
+        if (_healthFailCount < 5)
+        {
+            if (_healthFailCount >= 2 && State is EngineState.Ready or EngineState.Starting)
+                UpdateState(State, $"健康检查暂时超时（第 {_healthFailCount} 次），正在持续重试…");
+            return;
+        }
+
+        bool exitedNow = false;
+        if (proc != null)
+        {
+            try { exitedNow = proc.HasExited; } catch { exitedNow = true; }
+        }
+        if (proc != null && exitedNow)
+        {
+            if (State != EngineState.Error)
+            {
+                int code = 0;
+                try { code = proc.ExitCode; } catch { }
+                Health = null;
+                UpdateState(EngineState.Error, $"引擎进程已退出（退出码 {code}），端口无响应，后台持续探测中");
+            }
         }
         else
         {
-            if (proc != null)
-            {
-                bool exited = false;
-                try { exited = proc.HasExited; } catch { exited = true; }
-                if (exited)
-                {
-                    if (State is not (EngineState.Stopping or EngineState.Stopped))
-                    {
-                        int code = 0;
-                        try { code = proc.ExitCode; } catch { }
-                        Health = null;
-                        UpdateState(EngineState.Error, $"引擎进程已退出（退出码 {code}），请查看日志");
-                    }
-                    _pollCts?.Cancel();
-                }
-            }
-            else
-            {
-                // 接管的外部服务已经消失
-                Health = null;
-                External = false;
-                UpdateState(EngineState.Stopped, "引擎未运行");
-                _pollCts?.Cancel();
-            }
+            Health = null;
+            External = proc == null ? true : External;
+            UpdateState(EngineState.Stopped, "引擎连续健康检查超时（服务未响应），后台持续探测恢复…");
         }
     }
 
@@ -274,7 +287,9 @@ public sealed class BasaltServer : IDisposable
 
     public async Task StopAsync()
     {
-        if (State is EngineState.Stopped or EngineState.Stopping) return;
+        if (State is EngineState.Stopped or EngineState.Stopping) { _manualStop = true; return; }
+        _manualStop = true;
+        _healthFailCount = 0;
         UpdateState(EngineState.Stopping, "正在停止引擎…");
         _pollCts?.Cancel();
 

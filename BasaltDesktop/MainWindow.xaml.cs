@@ -44,12 +44,30 @@ public partial class MainWindow : Window
             }
         }
         catch { }
+        SourceInitialized += (_, _) =>
+        {
+            try { AppIconService.ApplyToWindow(this); } catch { }
+        };
+        ContentRendered += (_, _) =>
+        {
+            try { AppIconService.ApplyToWindow(this); } catch { }
+        };
         SetupTray();
         ThemeManager.Changed += OnThemeChanged;
         App.Server.StateChanged += OnServerStateChanged;
         App.Downloader.TaskCompleted += OnDownloadCompleted;
+        UpstreamUpdateService.Changed += OnUpstreamChanged;
         _dashTimer.Tick += async (_, _) => await UpdateDashboardAsync();
         Loaded += OnLoaded;
+        // WPF 会在窗口启动完成后异步用内部合成的 BitmapFrame HICON 覆盖 Win32 图标（任务栏渲染该合成句柄会回退灰框），
+        // 这里定时检测窗口 HICON 是否被替换，一旦被覆盖立即重发原生 LoadImage 图标句柄。
+        var iconGuardTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+        iconGuardTimer.Tick += (_, _) =>
+        {
+            try { AppIconService.ApplyToWindow(this); } catch { }
+        };
+        iconGuardTimer.Start();
+        Closed += (_, _) => iconGuardTimer.Stop();
         Closed += OnClosed;
     }
 
@@ -59,6 +77,7 @@ public partial class MainWindow : Window
         ThemeManager.Changed -= OnThemeChanged;
         App.Server.StateChanged -= OnServerStateChanged;
         App.Downloader.TaskCompleted -= OnDownloadCompleted;
+        UpstreamUpdateService.Changed -= OnUpstreamChanged;
         DisposeTray();
     }
 
@@ -94,6 +113,11 @@ public partial class MainWindow : Window
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
+        // 句柄与 WPF Icon 属性都应用完成后再固化一次任务栏图标属性，防止被 WPF 默认图标覆盖
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            try { AppIconService.ApplyToWindow(this); } catch { }
+        }), System.Windows.Threading.DispatcherPriority.ContextIdle);
         var initNav = _initialNav switch
         {
             "models" => (System.Windows.Controls.Primitives.ToggleButton)NavModels,
@@ -107,6 +131,7 @@ public partial class MainWindow : Window
         if (initNav != null) initNav.IsChecked = true;
         ApplyWindowTheme();
         UpdateServerUi();
+        UpdateUpstreamIndicator();
         _dashTimer.Start();
         if (App.Server.State is EngineState.Stopped or EngineState.Error)
         {
@@ -212,13 +237,39 @@ public partial class MainWindow : Window
         if (tag == "models") ModelsPage.OnShown();
         if (tag == "config") ConfigPage.OnShown();
         if (tag == "settings") SettingsPage.RefreshView();
-        if (tag == "engine") MonitorPage.RefreshStateSection();
+        if (tag == "engine") { MonitorPage.RefreshStateSection(); MonitorPage.RefreshUpstreamCard(); }
         if (tag == "console") ConsolePage.RefreshServerUi();
     }
 
     private void TopRefreshModels_Click(object sender, RoutedEventArgs e)
     {
         ModelsPage.TriggerManualRefresh();
+    }
+
+    private void OnUpstreamChanged()
+    {
+        try { Dispatcher.BeginInvoke(new Action(UpdateUpstreamIndicator)); } catch { }
+    }
+
+    private void UpdateUpstreamIndicator()
+    {
+        var s = UpstreamUpdateService.Current;
+        bool show = s.HasUpdate;
+        TopUpstreamBtn.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        NavEngineUpdDot.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        if (show)
+        {
+            TopUpstreamText.Text = s.AheadCount > 1 ? $"↑ 上游有 {s.AheadCount} 个新提交" : "↑ 上游有新提交";
+            TopUpstreamBtn.ToolTip = $"上游 {UpstreamUpdateService.RepoOwnerName} 有新提交尚未合并\n" +
+                                     $"最新：{s.RemoteShortSha} {s.LatestTitle}（{s.LatestDateText}）\n" +
+                                     $"本地基线：{s.LocalShortSha}   ·   {s.CheckedText}\n点击前往「引擎」页查看详情";
+        }
+    }
+
+    private void TopUpstream_Click(object sender, RoutedEventArgs e)
+    {
+        NavEngine.IsChecked = true;
+        MonitorPage.RefreshUpstreamCard();
     }
 
     private async Task UpdateDashboardAsync()

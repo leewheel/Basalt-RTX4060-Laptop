@@ -135,6 +135,9 @@ public partial class ModelsView : UserControl
     private int _zhRunId;
 
     private DateTime _lastDirInfo = DateTime.MinValue;
+    private string _updatesSig = "";
+    private string _updateCardSig = "";
+    private readonly List<(ProgressBar Bar, TextBlock Txt, string LocalPath)> _updateProgRefs = new();
 
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(320) };
 
@@ -196,6 +199,9 @@ public partial class ModelsView : UserControl
         var (models, fromCache) = ModelCatalog.Load();
         _all = models;
         _fromOnlineCache = fromCache;
+        ModelUpdateService.Changed += OnModelUpdatesChanged;
+        _updatesSig = UpdateSetSig();
+        UpdateModelUpdateBanner();
         foreach (var rk in new[] { "latest", "downloads", "likes" })
         {
             var (cachedRanked, rankedAt) = RecentModelService.LoadCache(rk);
@@ -345,11 +351,19 @@ public partial class ModelsView : UserControl
         else if (l.ConfigAlias.Length > 0) { badge = $"✓ 已安装 · 配置 {l.ConfigAlias} 引用"; fg = Brush("#3FB950"); bg = Brush("#12261A"); }
         else { badge = "✓ 本机已安装"; fg = Brush("#3FB950"); bg = Brush("#12261A"); }
         string typeTxt = l.Base == null ? "社区/未收录权重" : (l.Base.Type.ToLowerInvariant() == "dense" ? "稠密" : "MoE") + " · 同系参考已匹配";
+        string sub = $"本机已安装 · {FmtSize(l.Size)} · {typeTxt}";
+        var upd = ModelUpdateService.GetUpdateForFile(l.File);
+        if (upd != null)
+        {
+            badge = "↑ 有更新版本";
+            fg = Brush("#1A1004"); bg = Brush("#F5A623");
+            sub += $" · 远程 {upd.RemoteTimeText} 已重新发布";
+        }
         return new ModelItem
         {
             Model = cm,
             Name = cm.Name,
-            Sub = $"本机已安装 · {FmtSize(l.Size)} · {typeTxt}",
+            Sub = sub,
             BadgeText = badge,
             BadgeVis = Visibility.Visible,
             BadgeFg = fg,
@@ -671,6 +685,7 @@ public partial class ModelsView : UserControl
             ScanLocalFiles();
             UpdateScopeTextForMode("installed");
             RefreshListBadges(selectFirst: true);
+            _ = ModelUpdateService.CheckAsync(true);
         }
         else _ = RefreshCatalogOnlineSafeAsync(restart: true);
     }
@@ -835,9 +850,15 @@ public partial class ModelsView : UserControl
             var t = _downloader.FindTask(Path.Combine(AppPaths.ModelsDir, ModelDownloader.RepoFolder(p.Repo), p.File));
             return t != null && t.State is DlState.Running or DlState.Paused or DlState.Queued;
         });
+        var updPack = packs.FirstOrDefault(p => ModelUpdateService.HasUpdate(Path.GetFileName(p.File)));
         string badge = "";
         Brush fg = ChipFg, bg = ChipBg;
-        if (inUse)
+        if (updPack != null)
+        {
+            badge = "↑ 有更新版本";
+            fg = Brush("#1A1004"); bg = Brush("#F5A623");
+        }
+        else if (inUse)
         {
             if (inUsePack!.Official) { badge = "★ 当前配置在用"; }
             else
@@ -858,6 +879,7 @@ public partial class ModelsView : UserControl
         if (!string.IsNullOrEmpty(m.Repo) && ModelCatalog.RepoCreated.TryGetValue(m.Repo, out var cDate))
             sub += " · 发布 " + cDate;
         if (m.IsDeprecated && !badge.StartsWith("已弃用")) sub = "已弃用 · " + sub;
+        if (updPack != null) sub += " · 已下载权重有新版可更新";
         return new ModelItem
         {
             Model = m,
@@ -883,7 +905,7 @@ public partial class ModelsView : UserControl
         if (_listMode == "installed")
         {
             var instItems = new List<ModelItem>();
-            foreach (var l in _localModels.OrderByDescending(l => l.Active).ThenByDescending(l => l.ConfigAlias.Length > 0).ThenBy(l => l.File, StringComparer.OrdinalIgnoreCase))
+            foreach (var l in _localModels.OrderByDescending(l => ModelUpdateService.HasUpdate(l.File)).ThenByDescending(l => l.Active).ThenByDescending(l => l.ConfigAlias.Length > 0).ThenBy(l => l.File, StringComparer.OrdinalIgnoreCase))
             {
                 var cm = MakeLocalCatalogModel(l);
                 l.Base = MatchBase(_all, l.File);
@@ -1329,6 +1351,7 @@ public partial class ModelsView : UserControl
         DetailScroll.ScrollToTop();
         RefreshTaskPanel();
         RenderComparison();
+        RefreshDetailUpdateCard(true);
     }
 
     private void OpenHf_Click(object sender, RoutedEventArgs e)
@@ -1820,6 +1843,7 @@ public partial class ModelsView : UserControl
         if (installed)
         {
             parts.Add("✓ 已下载");
+            if (ModelUpdateService.HasUpdate(e.File)) parts.Add("↑ HF 上有更新版本（见上方橙色更新卡）");
             if (local != null && _configInUse.Contains(e.File))
             {
                 var li = _localModels.FirstOrDefault(x => x.File.Equals(e.File, StringComparison.OrdinalIgnoreCase));
@@ -1832,7 +1856,7 @@ public partial class ModelsView : UserControl
         if (sub != row.SubSig) { row.SubSig = sub; row.SubText.Text = sub; }
 
         // ----- 动作按钮
-        string actKey = installed ? "installed"
+        string actKey = installed ? (ModelUpdateService.HasUpdate(e.File) ? "update" : "installed")
             : task == null || task.State is DlState.Canceled or DlState.Done ? "none"
             : task.State switch { DlState.Running => "running", DlState.Paused => "paused", DlState.Error => "error", DlState.Queued => "queued", _ => "none" };
         if (force || actKey != row.ActSig)
@@ -1848,6 +1872,7 @@ public partial class ModelsView : UserControl
                 case "queued": AddAction(row, "取消", "cancel", primary: false, ghost: true); break;
                 case "error": AddAction(row, "重试", "retry", primary: true); AddAction(row, "取消", "cancel", primary: false, ghost: true); break;
                 case "installed": AddAction(row, "打开位置", "open", primary: false, ghost: true); AddAction(row, "删除", "delete", primary: false, ghost: true); break;
+                case "update": AddAction(row, "↓ 下载更新版本", "update", primary: true); AddAction(row, "打开位置", "open", primary: false, ghost: true); AddAction(row, "删除", "delete", primary: false, ghost: true); break;
             }
         }
 
@@ -1925,6 +1950,24 @@ public partial class ModelsView : UserControl
                     long need = row.RemoteSize ?? _downloader.KnownSize(e.Repo, e.File) ?? 0;
                     if (need > 0 && !EnsureDiskSpace(need)) return;
                     _downloader.Start(e.Repo, e.File, _selected?.Id ?? "");
+                    break;
+                }
+                case "update":
+                {
+                    var u = ModelUpdateService.GetUpdateForFile(e.File);
+                    if (u == null) break;
+                    if (u.DownloadPendingReplace)
+                    {
+                        bool ok = await _downloader.ApplyPendingUpdateNowAsync(u.LocalPath, u.Repo, u.RemotePath, u.RemoteOid);
+                        if (ok) { ScanLocalFiles(); RefreshListBadges(); }
+                        RefreshDetailUpdateCard(true);
+                    }
+                    else
+                    {
+                        if (!EnsureDiskSpace(u.RemoteSize)) break;
+                        _downloader.StartUpdate(u.Repo, u.RemotePath, u.LocalPath, u.RemoteOid);
+                        RefreshDetailUpdateCard(true);
+                    }
                     break;
                 }
                 case "pause":
@@ -2119,6 +2162,401 @@ public partial class ModelsView : UserControl
         RefreshTaskPanel();
         RefreshDirInfo();
         RecomputeAdvisor();
+        UpdateModelUpdateBanner();
+        RefreshDetailUpdateCard(force);
+    }
+
+    // ============================================================ HF 模型更新提示与下载更新
+
+    private string UpdateSetSig()
+    {
+        var items = ModelUpdateService.Current.Items;
+        return string.Join("|", items.OrderBy(x => x.FileName).Select(x => x.FileName + ":" + x.RemoteOid + ":" + x.DownloadPendingReplace));
+    }
+
+    private void OnModelUpdatesChanged()
+    {
+        try
+        {
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                UpdateModelUpdateBanner();
+                RefreshDetailUpdateCard();
+                foreach (var row in _packRows) RefreshPackRow(row, false);
+                string sig = UpdateSetSig();
+                if (sig != _updatesSig)
+                {
+                    _updatesSig = sig;
+                    RefreshListBadges();
+                }
+            }));
+        }
+        catch { }
+    }
+
+    private void UpdateModelUpdateBanner()
+    {
+        if (ModelUpdateBanner == null) return;
+        try
+        {
+            var s = ModelUpdateService.Current;
+            bool checking = ModelUpdateService.IsChecking;
+            BannerCheckBtn.IsEnabled = !checking;
+            BannerCheckBtn.Content = checking ? "检查中…" : "检查更新";
+            DetailModelCheckBtn.IsEnabled = !checking;
+            DetailModelCheckBtn.Content = checking ? "正在检查…" : "重新检查更新";
+            ModelUpdateStatusText.Text = checking
+                ? "正在联网检查本机已下载模型是否有新版…"
+                : (s.CheckedAt == default
+                    ? "模型更新检测：启动后自动检查一次，此后每小时自动检查"
+                    : $"HF 更新检测：{s.CheckedAt.ToLocalTime():MM-dd HH:mm} 检查 · {s.StatusText}");
+
+            if (s.Items.Count == 0)
+            {
+                ModelUpdateBanner.Visibility = Visibility.Collapsed;
+                return;
+            }
+            ModelUpdateBanner.Visibility = Visibility.Visible;
+            ModelUpdateBannerHead.Text = $"↑ {s.Items.Count} 个已下载模型有新版本";
+            var first = s.Items[0];
+            string more = s.Items.Count > 1 ? $" 等 {s.Items.Count} 个文件" : "";
+            ModelUpdateBannerSub.Text = first.FileName + more + " 在 Hugging Face 上已有新版本权重。点下方按钮一键定位并下载更新。";
+        }
+        catch { }
+    }
+
+    private List<ModelFileUpdateItem> CurrentModelUpdates()
+    {
+        var all = ModelUpdateService.Current.Items;
+        if (_selected == null || all.Count == 0) return new List<ModelFileUpdateItem>();
+        if (_selected.Id.StartsWith("local:", StringComparison.Ordinal))
+        {
+            string fn = _selected.Id["local:".Length..];
+            return all.Where(u => u.FileName.Equals(fn, StringComparison.OrdinalIgnoreCase) ||
+                                  Path.GetFileName(u.LocalPath).Equals(fn, StringComparison.OrdinalIgnoreCase)).ToList();
+        }
+        var packFiles = new HashSet<string>(_packs.Select(p => Path.GetFileName(p.File)), StringComparer.OrdinalIgnoreCase);
+        string repo = _selected.Repo ?? "";
+        return all.Where(u =>
+            (!string.IsNullOrEmpty(repo) && u.Repo.Equals(repo, StringComparison.OrdinalIgnoreCase)) ||
+            packFiles.Contains(u.FileName)).GroupBy(u => u.FileName, StringComparer.OrdinalIgnoreCase).Select(g => g.First()).ToList();
+    }
+
+    private void RefreshDetailUpdateCard(bool force = false)
+    {
+        if (ModelUpdateCard == null) return;
+        if (_selected == null || DetailPanel.Visibility != Visibility.Visible)
+        {
+            ModelUpdateCard.Visibility = Visibility.Collapsed;
+            return;
+        }
+        var list = CurrentModelUpdates();
+        if (list.Count == 0)
+        {
+            ModelUpdateCard.Visibility = Visibility.Collapsed;
+            _updateCardSig = "";
+            return;
+        }
+
+        // 签名只包含结构状态（不包含实时进度百分比），避免下载中重建按钮导致点不动
+        string sig = string.Join("|", list.Select(u =>
+        {
+            var ut = _downloader?.FindUpdateTask(u.LocalPath);
+            string st = ut == null ? "none" : ut.State.ToString();
+            return $"{u.FileName}:{u.RemoteOid}:{st}:{u.DownloadPendingReplace}:{u.SummaryStatus}:{(u.SummaryZh?.Length ?? 0)}:{u.ReadmeNotesEn.Length}:{u.RecentCommitsText.Length}";
+        }));
+
+        if (force || sig != _updateCardSig)
+        {
+            _updateCardSig = sig;
+            ModelUpdateCard.Visibility = Visibility.Visible;
+            ModelUpdateItemsPanel.Children.Clear();
+            _updateProgRefs.Clear();
+            ModelUpdateCardSub.Text = $"检测到你已下载的 {list.Count} 个模型文件在 Hugging Face 上发布了新版本。可直接下载更新版本，下载完成后替换旧文件：";
+
+            foreach (var u in list)
+            {
+                var card = new Border
+                {
+                    Background = Brush("#160F05"),
+                    BorderBrush = Brush("#5C3D15"),
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(8),
+                    Padding = new Thickness(12, 10, 12, 10),
+                    Margin = new Thickness(0, 8, 0, 0),
+                };
+                var sp = new StackPanel();
+                sp.Children.Add(new TextBlock
+                {
+                    Text = u.FileName,
+                    FontFamily = MarkdownView.MonoFont,
+                    FontSize = 13.2,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = Brush("#FFF1DC"),
+                    TextWrapping = TextWrapping.Wrap,
+                });
+                string sizeLine = u.RemoteSize != u.LocalSize && u.RemoteSize > 0
+                    ? $"大小变化：{FmtSize(u.LocalSize)} → {FmtSize(u.RemoteSize)}"
+                    : $"大小不变（{FmtSize(u.LocalSize)}，权重内容已重新构建）";
+                sp.Children.Add(new TextBlock
+                {
+                    Text = $"{u.Reason}\n{sizeLine}\n远程最后提交：{u.RemoteTimeText}   ·   本地下载时间：{u.LocalTimeText}\n来源仓库：{u.Repo}",
+                    Foreground = Brush("#E3CFAF"),
+                    FontSize = 12.2,
+                    LineHeight = 19,
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 6, 0, 0),
+                });
+                if (!string.IsNullOrWhiteSpace(u.RemoteCommitTitle))
+                {
+                    sp.Children.Add(new TextBlock
+                    {
+                        Text = "最新提交标题：" + u.RemoteCommitTitle + (u.CommitSha.Length >= 7 ? $"（commit {u.CommitSha[..7]}）" : ""),
+                        Foreground = Brush("#FFB020"),
+                        FontSize = 12.2,
+                        TextWrapping = TextWrapping.Wrap,
+                        Margin = new Thickness(0, 4, 0, 0),
+                    });
+                }
+
+                // ---- 这次更新改了什么：中文解读（本机模型总结） ----
+                sp.Children.Add(new TextBlock
+                {
+                    Text = "这次更新改了什么（中文解读）：",
+                    Foreground = Brush("#FFB020"),
+                    FontWeight = FontWeights.SemiBold,
+                    FontSize = 12.6,
+                    Margin = new Thickness(0, 10, 0, 0),
+                });
+                bool summarizing = ModelUpdateService.IsSummarizing(u.FileName);
+                sp.Children.Add(new TextBlock
+                {
+                    Text = !string.IsNullOrWhiteSpace(u.SummaryZh)
+                        ? u.SummaryZh
+                        : (summarizing && string.IsNullOrEmpty(u.SummaryStatus) ? "正在由本机模型生成中文解读…" : u.SummaryStatus),
+                    Foreground = !string.IsNullOrWhiteSpace(u.SummaryZh) ? Brush("#FFF3DC") : Brush("#CDB894"),
+                    FontSize = 12.8,
+                    LineHeight = 20.5,
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 4, 0, 0),
+                });
+
+                // ---- 作者更新日志与提交正文（完整原文，默认直接展开显示） ----
+                var notesSb = new System.Text.StringBuilder();
+                if (!string.IsNullOrWhiteSpace(u.CommitBody))
+                {
+                    notesSb.AppendLine("【权重提交正文】");
+                    notesSb.AppendLine(u.CommitBody.Trim());
+                }
+                if (!string.IsNullOrWhiteSpace(u.RecentCommitsText))
+                {
+                    if (notesSb.Length > 0) notesSb.AppendLine();
+                    notesSb.AppendLine("【本地下载之后作者的提交记录】");
+                    notesSb.AppendLine(u.RecentCommitsText.Trim());
+                }
+                if (!string.IsNullOrWhiteSpace(u.ReadmeNotesEn))
+                {
+                    if (notesSb.Length > 0) notesSb.AppendLine();
+                    notesSb.AppendLine(u.ReadmeNotesEn.Trim());
+                }
+                string origNotes = notesSb.Length > 0
+                    ? notesSb.ToString().Trim()
+                    : "（作者在提交中未附详细文字说明，可点击下方「在 HF 查看更新详情」查看仓库完整提交与讨论。）";
+
+                sp.Children.Add(new TextBlock
+                {
+                    Text = "作者更新日志 / 提交说明（原文）：",
+                    Foreground = Brush("#E2C38B"),
+                    FontWeight = FontWeights.SemiBold,
+                    FontSize = 12.3,
+                    Margin = new Thickness(0, 11, 0, 0),
+                });
+                sp.Children.Add(new Border
+                {
+                    Background = Brush("#0E0903"),
+                    BorderBrush = Brush("#4A3214"),
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(6),
+                    Padding = new Thickness(11, 8, 11, 8),
+                    Margin = new Thickness(0, 4, 0, 0),
+                    Child = new TextBlock
+                    {
+                        Text = origNotes,
+                        Foreground = Brush("#D9CEBB"),
+                        FontSize = 12,
+                        LineHeight = 18.5,
+                        TextWrapping = TextWrapping.Wrap,
+                    },
+                });
+
+                var utask = _downloader?.FindUpdateTask(u.LocalPath);
+                if (utask != null)
+                {
+                    var bar = new ProgressBar { Height = 6, Minimum = 0, Maximum = 100, Value = utask.Fraction * 100, Margin = new Thickness(0, 10, 0, 4) };
+                    var txt = new TextBlock { FontSize = 12, Foreground = Brush("#F5DDB8") };
+                    sp.Children.Add(bar);
+                    sp.Children.Add(txt);
+                    _updateProgRefs.Add((bar, txt, u.LocalPath));
+
+                    var btnRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 9, 0, 0) };
+                    if (utask.State == DlState.Running)
+                        btnRow.Children.Add(MakeUpdBtn("暂停更新下载", () => _downloader.Pause(utask)));
+                    else if (utask.State is DlState.Paused or DlState.Error)
+                        btnRow.Children.Add(MakeUpdBtn("继续下载", () => _downloader.Resume(utask), primary: true));
+                    btnRow.Children.Add(MakeUpdBtn("取消更新", async () => { await _downloader.CancelAsync(utask); RefreshDetailUpdateCard(true); }, ghost: true));
+                    sp.Children.Add(btnRow);
+                    UpdateOneUpdateProg(txt, bar, utask);
+                }
+                else
+                {
+                    var btnRow = new WrapPanel { Margin = new Thickness(0, 10, 0, 0) };
+                    if (u.DownloadPendingReplace)
+                    {
+                        sp.Children.Add(new TextBlock { Text = "新版已下载完成，等待替换旧文件。", Foreground = Brush("#FFB020"), FontSize = 12.3, Margin = new Thickness(0, 8, 0, 0) });
+                        btnRow.Children.Add(MakeUpdBtn("立即替换已下载新版", async () =>
+                        {
+                            bool ok = await _downloader.ApplyPendingUpdateNowAsync(u.LocalPath, u.Repo, u.RemotePath, u.RemoteOid);
+                            if (ok) { ScanLocalFiles(); RefreshListBadges(); }
+                            RefreshDetailUpdateCard(true);
+                        }, primary: true));
+                    }
+                    else
+                    {
+                        btnRow.Children.Add(MakeUpdBtn("↓ 下载更新版本", async () =>
+                        {
+                            if (!EnsureDiskSpace(u.RemoteSize)) return;
+                            _downloader.StartUpdate(u.Repo, u.RemotePath, u.LocalPath, u.RemoteOid);
+                            RefreshDetailUpdateCard(true);
+                        }, primary: true, tag: "DownloadModelUpdate_" + u.FileName));
+                    }
+                    btnRow.Children.Add(MakeUpdBtn("打开文件位置", () =>
+                    {
+                        try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $"/select,\"{u.LocalPath}\"") { UseShellExecute = false }); } catch { }
+                    }, ghost: true));
+                    btnRow.Children.Add(MakeUpdBtn("生成中文说明", async () =>
+                    {
+                        await ModelUpdateService.RegenerateSummaryAsync(u.FileName);
+                    }, primary: false));
+                    btnRow.Children.Add(MakeUpdBtn("在 HF 查看更新详情 ↗", () =>
+                    {
+                        string url = !string.IsNullOrEmpty(u.WebUrl) ? u.WebUrl : $"https://huggingface.co/{u.Repo}";
+                        try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); } catch { }
+                    }, ghost: true));
+                    btnRow.Children.Add(MakeUpdBtn("忽略本次更新", () =>
+                    {
+                        var r = MessageBox.Show($"本次忽略 {u.FileName} 的这个更新版本（{u.RemoteTimeText} 的提交）？\n\n以后远程再次发布新提交时仍会正常提醒。", "忽略本次模型更新", MessageBoxButton.YesNo, MessageBoxImage.Question);
+                        if (r == MessageBoxResult.Yes) ModelUpdateService.IgnoreCurrentVersion(u.FileName);
+                    }, ghost: true));
+                    sp.Children.Add(btnRow);
+                }
+
+                card.Child = sp;
+                ModelUpdateItemsPanel.Children.Add(card);
+            }
+        }
+
+        ModelUpdateCard.Visibility = Visibility.Visible;
+        // 无结构变化时只刷新进行中的进度条数值
+        foreach (var (bar, txt, localPath) in _updateProgRefs)
+        {
+            var ut = _downloader?.FindUpdateTask(localPath);
+            if (ut != null) UpdateOneUpdateProg(txt, bar, ut);
+        }
+    }
+
+    private static void UpdateOneUpdateProg(TextBlock txt, ProgressBar bar, DownloadTask ut)
+    {
+        bar.Value = ut.Fraction * 100;
+        string st = ut.State switch
+        {
+            DlState.Running => "正在下载更新包",
+            DlState.Paused => "已暂停",
+            DlState.Error => "下载中断（可点继续断点续传）",
+            DlState.Queued => "排队中",
+            _ => "处理中",
+        };
+        string totalStr = ut.Total > 0 ? FmtSize(ut.Total) : "?";
+        string line = $"{st} · {FmtSize(ut.Done)} / {totalStr} · {ut.Fraction * 100:F1}%";
+        if (ut.State == DlState.Running)
+        {
+            line += " · " + FmtSpeed(ut.SpeedBps);
+            if (ut.EtaSeconds >= 0) line += " · 剩余 " + FmtEta(ut.EtaSeconds);
+        }
+        if (ut.State == DlState.Error && !string.IsNullOrEmpty(ut.Error)) line += "\n" + ut.Error;
+        txt.Text = line;
+    }
+
+    private Button MakeUpdBtn(string text, Func<Task> act, bool primary = false, bool ghost = false, string? tag = null)
+    {
+        var b = new Button
+        {
+            Content = text,
+            FontSize = 12.3,
+            FontWeight = primary ? FontWeights.SemiBold : FontWeights.Normal,
+            Padding = new Thickness(13, 5, 13, 5),
+            Margin = new Thickness(0, 0, 8, 6),
+            Cursor = Cursors.Hand,
+        };
+        if (primary)
+        {
+            b.Background = Brush("#FFB020");
+            b.Foreground = Brush("#1A1206");
+            b.BorderBrush = Brush("#D29922");
+            b.BorderThickness = new Thickness(1);
+        }
+        else
+        {
+            b.Style = (Style)FindResource(ghost ? "BtnGhost" : "Btn");
+            b.Foreground = Brush("#F5DDB8");
+            b.Background = Brush("#2C1E0D");
+            b.BorderBrush = Brush("#6E4B1C");
+        }
+        if (tag != null) System.Windows.Automation.AutomationProperties.SetAutomationId(b, tag);
+        b.Click += async (_, _) => { try { await act(); } catch (Exception ex) { MessageBox.Show("操作失败：" + ex.Message, "模型更新"); } };
+        return b;
+    }
+
+    private Button MakeUpdBtn(string text, Action act, bool primary = false, bool ghost = false) =>
+        MakeUpdBtn(text, () => { act(); return Task.CompletedTask; }, primary, ghost);
+
+    private void BannerViewUpdates_Click(object sender, RoutedEventArgs e)
+    {
+        foreach (var item in ModeComboBox.Items)
+        {
+            if (item is ComboBoxItem cbi && (cbi.Tag as string) == "installed")
+            { ModeComboBox.SelectedItem = cbi; break; }
+        }
+        ScanLocalFiles();
+        RefreshListBadges(selectFirst: false);
+
+        var upd0 = ModelUpdateService.Current.Items.FirstOrDefault();
+        if (upd0 == null) return;
+        ModelItem? target = null;
+        foreach (var obj in ModelList.Items)
+        {
+            if (obj is not ModelItem mi) continue;
+            string fid = mi.Model.Id.StartsWith("local:", StringComparison.Ordinal) ? mi.Model.Id["local:".Length..] : "";
+            if (fid.Equals(upd0.FileName, StringComparison.OrdinalIgnoreCase)) { target = mi; break; }
+            if (ModelCatalog.GetPacks(mi.Model).Any(p => Path.GetFileName(p.File).Equals(upd0.FileName, StringComparison.OrdinalIgnoreCase)))
+            { target ??= mi; }
+        }
+        if (target != null)
+        {
+            _suppressSel = true;
+            ModelList.SelectedItem = target;
+            _suppressSel = false;
+            ShowModel(target.Model);
+        }
+        // 详情更新卡位于详情页顶部，确保滚动条回到顶部让用户第一眼看到
+        DetailScroll.ScrollToTop();
+    }
+
+    private async void BannerCheckUpdates_Click(object sender, RoutedEventArgs e)
+    {
+        UpdateModelUpdateBanner();
+        await ModelUpdateService.CheckAsync(true);
+        UpdateModelUpdateBanner();
+        RefreshDetailUpdateCard(true);
     }
 
     private void RefreshDirInfo()
